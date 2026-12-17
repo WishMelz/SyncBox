@@ -18,13 +18,29 @@ enum MessagePresentation {
         return result
     }
 
+    private static let linkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: "https?://[^\\s<>\"'　]+",
+        options: .caseInsensitive
+    )
+    private static let trailingLinkPunctuation = CharacterSet(charactersIn: ".,!?;:，。！？；：、）】》」』")
+    private static let isoDateLock = NSLock()
+    private static let isoWithFractionalSeconds: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+    private static let isoWithoutFractionalSeconds: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
+    }()
+
     static func links(_ text: String) -> [Link] {
-        guard let regex = try? NSRegularExpression(pattern: "https?://[^\\s<>\"'　]+", options: .caseInsensitive) else { return [] }
+        guard let regex = linkRegex else { return [] }
         let source = text as NSString
         return regex.matches(in: text, range: NSRange(location: 0, length: source.length)).compactMap { match in
             var candidate = source.substring(with: match.range)
-            let punctuation = CharacterSet(charactersIn: ".,!?;:，。！？；：、）】》」』")
-            candidate = candidate.trimmingCharacters(in: punctuation)
+            candidate = candidate.trimmingCharacters(in: trailingLinkPunctuation)
             for (open, close) in [("(", ")"), ("[", "]")] {
                 while candidate.hasSuffix(close) && candidate.components(separatedBy: close).count > candidate.components(separatedBy: open).count { candidate.removeLast() }
             }
@@ -34,11 +50,10 @@ enum MessagePresentation {
     }
 
     static func date(_ value: String) -> Date? {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) { return date }
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: value)
+        isoDateLock.withLock {
+            if let date = isoWithFractionalSeconds.date(from: value) { return date }
+            return isoWithoutFractionalSeconds.date(from: value)
+        }
     }
 
     static func startsDay(_ value: String, previous: String?) -> Bool {

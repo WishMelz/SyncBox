@@ -155,8 +155,8 @@ struct ConversationDetailView: View {
         #if os(macOS)
         .dropDestination(for: URL.self) { urls, _ in
             guard !urls.isEmpty, urls.allSatisfy(\.isFileURL), !model.sending else { return false }
-            do { try addFiles(urls); return true }
-            catch { model.error = userFacingError(error); return false }
+            addFiles(urls)
+            return true
         } isTargeted: { fileDropTargeted = $0 }
         .overlay { if fileDropTargeted && !model.sending {
             RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor, lineWidth: 2)
@@ -166,7 +166,7 @@ struct ConversationDetailView: View {
         .fileImporter(isPresented: $choosingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             do {
                 let urls = try result.get()
-                try addFiles(urls)
+                addFiles(urls)
             } catch { model.error = userFacingError(error) }
         }
         .fileImporter(isPresented: $choosingImage, allowedContentTypes: [.image]) { result in
@@ -258,35 +258,45 @@ struct ConversationDetailView: View {
         } message: { Text("图片会从消息中移除，消息文字会保留。") }
     }
 
-    private func addFiles(_ urls: [URL]) throws {
+    private func addFiles(_ urls: [URL]) {
         guard !model.sending else { return }
-        guard model.imageDrafts[conversation.id] == nil else { throw APIError(message: "请先移除待发送的图片") }
-        var files = model.fileDrafts[conversation.id] ?? []
-        guard files.count + urls.count <= 5 else { throw APIError(message: "最多选择 5 个附件") }
-        var staged: [PendingFile] = []
-        do {
-            for url in urls {
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-                guard values.isRegularFile == true else { throw APIError(message: "请选择文件，不能添加文件夹") }
-                let size = values.fileSize ?? 0
-                let totalSoFar = files.reduce(0, { $0 + $1.size })
-                guard size > 0, size + totalSoFar <= 20 * 1024 * 1024 else {
-                    throw APIError(message: "请选择非空文件，合计不超过 20 MB")
+        let conversationID = conversation.id
+        guard model.imageDrafts[conversationID] == nil else {
+            model.error = "请先移除待发送的图片"
+            return
+        }
+        let existingFiles = model.fileDrafts[conversationID] ?? []
+        guard existingFiles.count + urls.count <= 5 else {
+            model.error = "最多选择 5 个附件"
+            return
+        }
+        let existingSize = existingFiles.reduce(0) { $0 + $1.size }
+        Task { @MainActor in
+            do {
+                let staged = try await Task.detached(priority: .userInitiated) {
+                    try stagePendingFiles(urls, existingSize: existingSize)
+                }.value
+                let currentFiles = model.fileDrafts[conversationID] ?? []
+                let totalBytes = currentFiles.reduce(0) { $0 + $1.size } + staged.reduce(0) { $0 + $1.size }
+                guard !model.sending,
+                      model.imageDrafts[conversationID] == nil,
+                      currentFiles.count + staged.count <= 5,
+                      totalBytes <= 20 * 1024 * 1024 else {
+                    for file in staged { file.cleanup() }
+                    if model.imageDrafts[conversationID] != nil {
+                        model.error = "请先移除待发送的图片"
+                    } else if currentFiles.count + staged.count > 5 {
+                        model.error = "最多选择 5 个附件"
+                    } else if totalBytes > 20 * 1024 * 1024 {
+                        model.error = "请选择非空文件，合计不超过 20 MB"
+                    }
+                    return
                 }
-                let tempURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("syncbox-draft-\(UUID().uuidString)-\(url.lastPathComponent)")
-                try FileManager.default.copyItem(at: url, to: tempURL)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
-                let pending = PendingFile(name: url.lastPathComponent, size: size, fileURL: tempURL, ownsFile: true)
-                staged.append(pending)
-                files.append(pending)
+                model.fileDrafts[conversationID] = currentFiles + staged
+            } catch {
+                if error is CancellationError { return }
+                model.error = userFacingError(error)
             }
-            model.fileDrafts[conversation.id] = files
-        } catch {
-            for file in staged { file.cleanup() }
-            throw error
         }
     }
 
@@ -326,6 +336,35 @@ struct ConversationDetailView: View {
         }
     }
     #endif
+}
+
+private func stagePendingFiles(_ urls: [URL], existingSize: Int) throws -> [PendingFile] {
+    var staged: [PendingFile] = []
+    var runningSize = existingSize
+    do {
+        for url in urls {
+            try Task.checkCancellation()
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            guard values.isRegularFile == true else { throw APIError(message: "请选择文件，不能添加文件夹") }
+            let size = values.fileSize ?? 0
+            guard size > 0, size + runningSize <= 20 * 1024 * 1024 else {
+                throw APIError(message: "请选择非空文件，合计不超过 20 MB")
+            }
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(PendingFile.draftPrefix)\(UUID().uuidString)-\(url.lastPathComponent)")
+            try FileManager.default.copyItem(at: url, to: tempURL)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
+            let pending = PendingFile(name: url.lastPathComponent, size: size, fileURL: tempURL, ownsFile: true)
+            staged.append(pending)
+            runningSize += size
+        }
+        return staged
+    } catch {
+        for file in staged { file.cleanup() }
+        throw error
+    }
 }
 
 /// One stable lazy-list child per message. Date separators must be inside the

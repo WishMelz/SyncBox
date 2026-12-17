@@ -202,15 +202,27 @@ private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @u
 final class APIClient: APITransport, @unchecked Sendable {
     let server: URL
     let mediaCache = MediaCache()
+    private let tokenLock = NSLock()
+    private var _token: String?
     var token: String? {
-        didSet {
-            if token != oldValue {
+        get {
+            tokenLock.withLock { _token }
+        }
+        set {
+            let changed = tokenLock.withLock { () -> Bool in
+                let didChange = _token != newValue
+                _token = newValue
+                return didChange
+            }
+            if changed {
                 mediaCache.clear()
             }
         }
     }
     private let session: URLSession
     private let uploadLock = NSLock()
+    private var activeUploadID: UUID?
+    private var cancelledUploadID: UUID?
     private var activeUploadTask: Task<(Data, URLResponse), Error>?
 
     init(server: URL, session: URLSession? = nil) {
@@ -317,6 +329,29 @@ final class APIClient: APITransport, @unchecked Sendable {
             throw APIError(message: "最多 5 个非空文件，合计不超过 20 MB")
         }
 
+        let uploadID = UUID()
+        uploadLock.withLock {
+            activeUploadID = uploadID
+            cancelledUploadID = nil
+        }
+        defer {
+            uploadLock.withLock {
+                if activeUploadID == uploadID {
+                    activeUploadID = nil
+                    activeUploadTask = nil
+                }
+                if cancelledUploadID == uploadID {
+                    cancelledUploadID = nil
+                }
+            }
+        }
+
+        func checkUploadCancellation() throws {
+            try Task.checkCancellation()
+            let cancelled = uploadLock.withLock { cancelledUploadID == uploadID }
+            if cancelled { throw CancellationError() }
+        }
+
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("syncbox-upload-\(UUID().uuidString).multipart")
         defer { try? FileManager.default.removeItem(at: tempURL) }
@@ -342,6 +377,7 @@ final class APIClient: APITransport, @unchecked Sendable {
             }
             try writeString("--\(boundary)\r\nContent-Disposition: form-data; name=\"names\"\r\n\r\n\(names)\r\n")
             for file in files {
+                try checkUploadCancellation()
                 let multipartName = file.name
                     .replacingOccurrences(of: "\"", with: "_")
                     .replacingOccurrences(of: "\r", with: "_")
@@ -351,6 +387,7 @@ final class APIClient: APITransport, @unchecked Sendable {
                     let reader = try FileHandle(forReadingFrom: fileURL)
                     defer { try? reader.close() }
                     while true {
+                        try checkUploadCancellation()
                         var finished = false
                         try autoreleasepool {
                             let chunk = try reader.read(upToCount: 65_536)
@@ -363,10 +400,12 @@ final class APIClient: APITransport, @unchecked Sendable {
                         if finished { break }
                     }
                 } else {
+                    try checkUploadCancellation()
                     try handle.write(contentsOf: file.data)
                 }
                 try writeString("\r\n")
             }
+            try checkUploadCancellation()
             try writeString("--\(boundary)--\r\n")
             try handle.close()
         } catch {
@@ -374,6 +413,7 @@ final class APIClient: APITransport, @unchecked Sendable {
             throw error
         }
 
+        try checkUploadCancellation()
         let fileSize = try tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
         let totalExpected = Int64(fileSize)
 
@@ -396,11 +436,16 @@ final class APIClient: APITransport, @unchecked Sendable {
         let task = Task<(Data, URLResponse), Error> {
             try await self.session.upload(for: uploadRequest, fromFile: tempURL, delegate: delegate)
         }
-        uploadLock.withLock { activeUploadTask = task }
-        defer {
-            uploadLock.withLock {
-                activeUploadTask = nil
+        let alreadyCancelled: Bool = uploadLock.withLock {
+            if cancelledUploadID == uploadID {
+                return true
             }
+            activeUploadTask = task
+            return false
+        }
+        if alreadyCancelled {
+            task.cancel()
+            throw CancellationError()
         }
 
         let (data, response) = try await withTaskCancellationHandler {
@@ -420,9 +465,13 @@ final class APIClient: APITransport, @unchecked Sendable {
     }
 
     func cancelCurrentUpload() {
-        uploadLock.withLock {
-            activeUploadTask?.cancel()
+        let taskToCancel: Task<(Data, URLResponse), Error>? = uploadLock.withLock {
+            if let activeUploadID {
+                cancelledUploadID = activeUploadID
+            }
+            return activeUploadTask
         }
+        taskToCancel?.cancel()
     }
 
     func downloadBackup() async throws -> BackupPayload {

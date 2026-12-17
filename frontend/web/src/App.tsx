@@ -1,5 +1,5 @@
 import { cachedDeviceId, cacheDeviceId, deviceFingerprint } from '@/lib/device-identity';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { authApi, type Session } from '@/services/auth';
 import { devicesApi } from '@/services/devices';
 import { ApiError } from '@/services/api';
@@ -51,13 +51,21 @@ function storeSession(session: Session, storage: SessionStorageKind) {
 export function App() {
   const [stored] = useState(readStoredSession);
   const [session, setSession] = useState<Session | null>(stored.session);
+  const sessionRef = useRef<Session | null>(session);
+  sessionRef.current = session;
   const storageKind = useRef<SessionStorageKind>(stored.storage);
+  const verifiedTokenRef = useRef<string | null>(null);
+  const needsRevalidateRef = useRef(false);
+  const revalidateRef = useRef<() => void>(() => {});
   const [checking, setChecking] = useState(!!session),
     [error, setError] = useState('');
   function clear() {
     mediaCache.clear();
     getStorage('local')?.removeItem(key);
     getStorage('session')?.removeItem(key);
+    verifiedTokenRef.current = null;
+    needsRevalidateRef.current = false;
+    setError('');
     setSession(null);
     setChecking(false);
   }
@@ -103,37 +111,85 @@ export function App() {
     }
     storageKind.current = remember ? 'local' : 'session';
     storeSession(bound, storageKind.current);
+    verifiedTokenRef.current = bound.accessToken;
+    needsRevalidateRef.current = false;
+    setError('');
     setSession(bound);
     setChecking(false);
   }
+  const handleConnected = useCallback(() => {
+    revalidateRef.current();
+  }, []);
   useEffect(() => {
-    if (!session) return;
+    const initial = sessionRef.current;
+    if (!initial) {
+      revalidateRef.current = () => {};
+      return;
+    }
+    const token = initial.accessToken;
     let active = true;
-    authApi
-      .me(session.accessToken)
-      .then(async (user) => {
-        if (!active) return;
-        const bound = await bindDevice({ ...session, user });
-        if (active) {
+    let inFlight = false;
+
+    const verify = () => {
+      if (!active || inFlight) return;
+      const target = sessionRef.current;
+      if (!target || target.accessToken !== token) return;
+      inFlight = true;
+      void authApi
+        .me(token)
+        .then(async (user) => {
+          if (!active) return;
+          const bound = await bindDevice({ ...target, user });
+          if (!active) return;
+          verifiedTokenRef.current = token;
+          needsRevalidateRef.current = false;
+          setError('');
           setSession((current) => {
-            if (!current) return current;
+            if (!current || current.accessToken !== token) return current;
             const next = { ...current, user: bound.user };
             storeSession(next, storageKind.current);
             return next;
           });
           setChecking(false);
-        }
-      })
-      .catch((e) => {
-        if (!active) return;
-        if (e instanceof ApiError && e.status === 401) clear();
-        else {
-          setError('无法连接服务，请检查网络后重试');
-          setChecking(false);
-        }
-      });
+        })
+        .catch((e) => {
+          if (!active) return;
+          if (e instanceof ApiError && e.status === 401) {
+            clear();
+          } else {
+            needsRevalidateRef.current = true;
+            setError('无法连接服务，请检查网络，恢复连接后将自动同步');
+            setChecking(false);
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+
+    revalidateRef.current = () => {
+      if (needsRevalidateRef.current) verify();
+    };
+
+    if (verifiedTokenRef.current === token) {
+      setChecking(false);
+    } else {
+      verify();
+    }
+
+    const handleOnline = () => {
+      if (needsRevalidateRef.current) verify();
+    };
+    const handleVisible = () => {
+      if (!document.hidden && needsRevalidateRef.current) verify();
+    };
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisible);
     return () => {
       active = false;
+      revalidateRef.current = () => {};
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisible);
     };
   }, [session?.accessToken]);
   if (checking) return <div className="grid min-h-svh place-items-center">正在连接个人空间…</div>;
@@ -143,8 +199,15 @@ export function App() {
       <WorkspacePage
         session={session}
         onExpired={clear}
+        onConnected={handleConnected}
         onLogout={async () => {
-          await authApi.logout(session.accessToken);
+          try {
+            await authApi.logout(session.accessToken);
+          } catch (e) {
+            if (!(e instanceof ApiError && e.status === 401)) {
+              throw e;
+            }
+          }
           clear();
         }}
       />

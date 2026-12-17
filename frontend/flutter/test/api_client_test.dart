@@ -216,4 +216,60 @@ void main() {
     );
     api.close();
   });
+
+  test(
+    'media and upload methods wrap network exceptions and decode UTF-8 errors',
+    () async {
+      final networkApi = ApiClient(
+        Uri.parse('https://example.com'),
+        client: MockClient((_) async {
+          throw const SocketException('connection refused');
+        }),
+      )..token = 'token';
+      await expectLater(
+        networkApi.imageBytes('m1'),
+        throwsA(isA<ApiException>()),
+      );
+      await expectLater(
+        networkApi.sendImage('c1', Uint8List.fromList([1, 2, 3]), 'hi'),
+        throwsA(isA<ApiException>()),
+      );
+      await expectLater(
+        networkApi.attachmentBytes('m1', 'a1'),
+        throwsA(isA<ApiException>()),
+      );
+      networkApi.close();
+
+      final utf8ErrorBytes = utf8.encode('{"message":"图片超过大小限制"}');
+      final errorApi = ApiClient(
+        Uri.parse('https://example.com'),
+        client: MockClient(
+          (_) async => http.Response.bytes(
+            utf8ErrorBytes,
+            400,
+            headers: {'content-type': 'application/json'},
+          ),
+        ),
+      )..token = 'token';
+      await expectLater(
+        errorApi.sendImage('c1', Uint8List.fromList([1, 2, 3]), ''),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.status, 'status', 400)
+              .having((e) => e.message, 'message', '图片超过大小限制'),
+        ),
+      );
+      await expectLater(
+        errorApi.sendFiles('c1', [
+          UploadFile.bytes(name: 'a.txt', bytes: Uint8List.fromList([1, 2])),
+        ], ''),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.status, 'status', 400)
+              .having((e) => e.message, 'message', '图片超过大小限制'),
+        ),
+      );
+      errorApi.close();
+    },
+  );
 }

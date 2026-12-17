@@ -174,19 +174,39 @@ class ApiClient {
     return connection;
   }
 
+  String _parseErrorMessage(Uint8List bodyBytes, String fallback) {
+    try {
+      final decoded = jsonDecode(utf8.decode(bodyBytes));
+      if (decoded is Map) {
+        final message = decoded['message'];
+        if (message is List) return message.join('；');
+        if (message != null) return message.toString();
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
   Future<Uint8List> imageBytes(String messageId) {
     final path = '/messages/$messageId/image';
     return mediaCache.getOrFetch(server, token, path, () async {
       final request = http.Request('GET', server.replace(path: '/api/v1$path'))
         ..followRedirects = false;
       if (token != null) request.headers['Authorization'] = 'Bearer $token';
-      final response = await http.Response.fromStream(
-        await _client.send(request),
-      ).timeout(const Duration(seconds: 20));
-      if (response.statusCode != 200) {
-        throw ApiException('图片加载失败', response.statusCode);
+      try {
+        final response = await (() async => http.Response.fromStream(
+          await _client.send(request),
+        ))().timeout(const Duration(seconds: 20));
+        if (response.statusCode != 200) {
+          throw ApiException('图片加载失败', response.statusCode);
+        }
+        return response.bodyBytes;
+      } on TimeoutException {
+        throw const ApiException('图片加载超时，请重试');
+      } on SocketException {
+        throw const ApiException('无法连接服务，请检查网络');
+      } on http.ClientException {
+        throw const ApiException('网络连接失败，请稍后重试');
       }
-      return response.bodyBytes;
     });
   }
 
@@ -206,15 +226,22 @@ class ApiClient {
     request.files.add(
       http.MultipartFile.fromBytes('image', bytes, filename: 'image'),
     );
-    final response = await http.Response.fromStream(
-      await _client.send(request),
-    ).timeout(const Duration(seconds: 30));
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      dynamic message;
-      try {
-        message = (jsonDecode(response.body) as Map)['message'];
-      } catch (_) {}
-      throw ApiException(message?.toString() ?? '图片发送失败', response.statusCode);
+    try {
+      final response = await (() async => http.Response.fromStream(
+        await _client.send(request),
+      ))().timeout(const Duration(seconds: 30));
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _parseErrorMessage(response.bodyBytes, '图片发送失败'),
+          response.statusCode,
+        );
+      }
+    } on TimeoutException {
+      throw const ApiException('图片上传超时，请重试');
+    } on SocketException {
+      throw const ApiException('无法连接服务，请检查网络');
+    } on http.ClientException {
+      throw const ApiException('网络连接失败，请稍后重试');
     }
   }
 
@@ -229,13 +256,21 @@ class ApiClient {
       final request = http.Request('GET', server.replace(path: '/api/v1$path'))
         ..followRedirects = false;
       if (token != null) request.headers['Authorization'] = 'Bearer $token';
-      final response = await http.Response.fromStream(
-        await _client.send(request),
-      ).timeout(const Duration(seconds: 120));
-      if (response.statusCode != 200) {
-        throw ApiException('文件读取失败或已被清理', response.statusCode);
+      try {
+        final response = await (() async => http.Response.fromStream(
+          await _client.send(request),
+        ))().timeout(const Duration(seconds: 120));
+        if (response.statusCode != 200) {
+          throw ApiException('文件读取失败或已被清理', response.statusCode);
+        }
+        return response.bodyBytes;
+      } on TimeoutException {
+        throw const ApiException('文件下载超时，请重试');
+      } on SocketException {
+        throw const ApiException('无法连接服务，请检查网络');
+      } on http.ClientException {
+        throw const ApiException('网络连接失败，请稍后重试');
       }
-      return response.bodyBytes;
     }
 
     if (preview) {
@@ -322,18 +357,17 @@ class ApiClient {
     cancelToken?._bind(uploadClient);
 
     try {
-      final response = await http.Response.fromStream(
+      final response = await (() async => http.Response.fromStream(
         await uploadClient.send(request),
-      ).timeout(const Duration(seconds: 120));
+      ))().timeout(const Duration(seconds: 120));
       if (cancelToken?.isCancelled == true) {
         throw const UploadCancelledException();
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        dynamic message;
-        try {
-          message = (jsonDecode(response.body) as Map)['message'];
-        } catch (_) {}
-        throw ApiException(message?.toString() ?? '附件发送失败', response.statusCode);
+        throw ApiException(
+          _parseErrorMessage(response.bodyBytes, '附件发送失败'),
+          response.statusCode,
+        );
       }
     } on UploadCancelledException {
       rethrow;
@@ -363,16 +397,12 @@ class ApiClient {
     request.headers['Accept'] = 'application/x-sqlite3';
     if (token != null) request.headers['Authorization'] = 'Bearer $token';
     try {
-      final response = await http.Response.fromStream(
+      final response = await (() async => http.Response.fromStream(
         await _client.send(request),
-      ).timeout(const Duration(seconds: 120));
+      ))().timeout(const Duration(seconds: 120));
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        dynamic message;
-        try {
-          message = (jsonDecode(utf8.decode(response.bodyBytes)) as Map)['message'];
-        } catch (_) {}
         throw ApiException(
-          message?.toString() ?? '备份下载失败，请重试',
+          _parseErrorMessage(response.bodyBytes, '备份下载失败，请重试'),
           response.statusCode,
         );
       }
@@ -381,7 +411,7 @@ class ApiClient {
       if (expected == null || expected.isEmpty) {
         throw const ApiException('备份缺少完整性校验信息，未保存文件');
       }
-      final actual = sha256Hex(response.bodyBytes);
+      final actual = await sha256HexAsync(response.bodyBytes);
       if (actual != expected) {
         throw const ApiException('备份校验失败，未保存文件');
       }

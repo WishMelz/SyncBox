@@ -22,7 +22,10 @@ export function useMessageHistory(
   const getEntry = (id: string | undefined, search: string) => {
     const key = `${id ?? ''}:${search}`;
     let entry = cache.get(key);
-    if (!entry) {
+    if (entry) {
+      cache.delete(key);
+      cache.set(key, entry);
+    } else {
       entry = {
         history: new MessageHistory<Message>((options) =>
           conversationsApi.history(token, id!, search, 1, options),

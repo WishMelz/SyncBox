@@ -22,7 +22,12 @@ export class EventsController {
     try {
       user = await this.auth.validateSession(token, true);
     } catch {
-      response.status(401).json({ message: '登录已过期，请重新登录' });
+      if (!request.destroyed && !response.writableEnded) {
+        response.status(401).json({ message: '登录已过期，请重新登录' });
+      }
+      return;
+    }
+    if (request.destroyed || response.writableEnded || response.destroyed) {
       return;
     }
     response.status(200);
@@ -31,7 +36,6 @@ export class EventsController {
     response.setHeader('Connection', 'keep-alive');
     response.setHeader('X-Accel-Buffering', 'no');
     response.flushHeaders?.();
-    response.write(`retry: 3000\n\n`);
 
     const configuredMs = Number(process.env.SSE_HEARTBEAT_MS ?? 20_000);
     const heartbeatMs =
@@ -39,25 +43,53 @@ export class EventsController {
     let closed = false;
     let ticks = 0;
     let checking = false;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let unsubscribe: () => void = () => undefined;
     let cleanupRegistry: () => void = () => undefined;
-
-    const unsubscribe = this.events.subscribe(user.id, (event) => {
-      if (!closed && !response.writableEnded) {
-        response.write(`event: sync\ndata: ${JSON.stringify(event)}\n\n`);
-      }
-    });
 
     const close = () => {
       if (closed) return;
       closed = true;
-      clearInterval(heartbeat);
+      if (heartbeat) clearInterval(heartbeat);
       unsubscribe();
       cleanupRegistry();
-      if (!response.writableEnded) response.end();
+      if (!response.writableEnded && !response.destroyed) {
+        try {
+          response.end();
+        } catch {
+          /* Ignore socket teardown errors on already-closing streams. */
+        }
+      }
     };
 
-    const heartbeat = setInterval(() => {
-      if (closed || response.writableEnded) {
+    const safeWrite = (chunk: string) => {
+      if (closed || request.destroyed || response.writableEnded || response.destroyed) {
+        close();
+        return false;
+      }
+      try {
+        response.write(chunk);
+        return true;
+      } catch {
+        close();
+        return false;
+      }
+    };
+
+    if (!safeWrite('retry: 3000\n\n')) {
+      return;
+    }
+    if (request.destroyed || response.writableEnded || response.destroyed) {
+      close();
+      return;
+    }
+
+    unsubscribe = this.events.subscribe(user.id, (event) => {
+      safeWrite(`event: sync\ndata: ${JSON.stringify(event)}\n\n`);
+    });
+
+    heartbeat = setInterval(() => {
+      if (closed || request.destroyed || response.writableEnded || response.destroyed) {
         close();
         return;
       }
@@ -68,7 +100,7 @@ export class EventsController {
         void this.auth
           .validateSession(token, true)
           .then(() => {
-            if (!closed && !response.writableEnded) response.write(': heartbeat\n\n');
+            safeWrite(': heartbeat\n\n');
           })
           .catch(() => {
             close();
@@ -78,7 +110,7 @@ export class EventsController {
           });
         return;
       }
-      response.write(': heartbeat\n\n');
+      safeWrite(': heartbeat\n\n');
     }, heartbeatMs);
     heartbeat.unref?.();
 
@@ -89,7 +121,11 @@ export class EventsController {
       close,
     });
 
-    request.on('close', close);
-    response.on('close', close);
+    request.once('close', close);
+    response.once('close', close);
+    response.once('error', close);
+    if (request.destroyed || response.writableEnded || response.destroyed) {
+      close();
+    }
   }
 }

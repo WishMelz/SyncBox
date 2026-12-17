@@ -100,4 +100,98 @@ void main() {
     expect(cache.length, 0);
     expect(cache.bytes, 0);
   });
+
+  test(
+    'clear prevents in-flight fetch from repopulating cache or clearing newer request',
+    () async {
+      final cache = MemoryMediaCache();
+      final server = Uri.parse('https://a.example.com');
+      final stale = Completer<Uint8List>();
+      final fresh = Completer<Uint8List>();
+
+      final f1 = cache.getOrFetch(
+        server,
+        'token-a',
+        '/messages/m1/image',
+        () => stale.future,
+      );
+
+      cache.clear();
+
+      final f2 = cache.getOrFetch(
+        server,
+        'token-a',
+        '/messages/m1/image',
+        () => fresh.future,
+      );
+
+      stale.complete(Uint8List.fromList([1, 2, 3, 4]));
+      expect(await f1, [1, 2, 3, 4]);
+      expect(cache.length, 0);
+      expect(cache.bytes, 0);
+
+      fresh.complete(Uint8List.fromList([9, 8]));
+      expect(await f2, [9, 8]);
+      expect(cache.length, 1);
+      expect(cache.bytes, 2);
+
+      var refetchCount = 0;
+      final cached = await cache.getOrFetch(
+        server,
+        'token-a',
+        '/messages/m1/image',
+        () async {
+          refetchCount++;
+          return Uint8List(0);
+        },
+      );
+      expect(refetchCount, 0);
+      expect(cached, [9, 8]);
+    },
+  );
+
+  test(
+    'invalidatePath prevents in-flight fetch from repopulating deleted resource',
+    () async {
+      final cache = MemoryMediaCache();
+      final server = Uri.parse('https://a.example.com');
+      final stale = Completer<Uint8List>();
+      final other = Completer<Uint8List>();
+
+      final f1 = cache.getOrFetch(
+        server,
+        'token-a',
+        '/messages/m1/image',
+        () => stale.future,
+      );
+      final f2 = cache.getOrFetch(
+        server,
+        'token-a',
+        '/messages/m2/image',
+        () => other.future,
+      );
+
+      cache.invalidateMessage('m1');
+
+      stale.complete(Uint8List.fromList([1, 2, 3]));
+      other.complete(Uint8List.fromList([4, 5]));
+      expect(await f1, [1, 2, 3]);
+      expect(await f2, [4, 5]);
+      expect(cache.length, 1);
+      expect(cache.bytes, 2);
+
+      var m1Fetches = 0;
+      final refreshed = await cache.getOrFetch(
+        server,
+        'token-a',
+        '/messages/m1/image',
+        () async {
+          m1Fetches++;
+          return Uint8List.fromList([7]);
+        },
+      );
+      expect(m1Fetches, 1);
+      expect(refreshed, [7]);
+    },
+  );
 }

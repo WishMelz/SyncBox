@@ -49,7 +49,9 @@ struct LocalSessionStore: SessionStore {
 
     init(defaults: UserDefaults = .standard, directory: URL? = nil) {
         preferences = PreferencesConnectionStore(defaults: defaults)
-        self.directory = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let baseDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        self.directory = directory ?? baseDirectory
             .appendingPathComponent("SyncBox/Session", isDirectory: true)
     }
 
@@ -66,23 +68,26 @@ struct LocalSessionStore: SessionStore {
 
     func save(_ value: SavedConnection) throws {
         let manager = FileManager.default
-        // Remove stale credentials before updating the destination server.
-        if manager.fileExists(atPath: tokenURL.path) { try manager.removeItem(at: tokenURL) }
-        try preferences.save(value)
-        guard let token = value.token else { return }
-        try manager.createDirectory(at: directory, withIntermediateDirectories: true,
-                                    attributes: [.posixPermissions: 0o700])
-        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        var excludedDirectory = directory
-        var resources = URLResourceValues()
-        resources.isExcludedFromBackup = true
-        try excludedDirectory.setResourceValues(resources)
-        let data = try JSONEncoder().encode(Credential(server: value.server, token: token))
-        #if os(iOS)
-        try data.write(to: tokenURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-        #else
-        try data.write(to: tokenURL, options: .atomic)
-        #endif
-        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenURL.path)
+        if let token = value.token {
+            try manager.createDirectory(at: directory, withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+            try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            var excludedDirectory = directory
+            var resources = URLResourceValues()
+            resources.isExcludedFromBackup = true
+            try? excludedDirectory.setResourceValues(resources)
+            let data = try JSONEncoder().encode(Credential(server: value.server, token: token))
+            #if os(iOS)
+            try data.write(to: tokenURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            #else
+            try data.write(to: tokenURL, options: .atomic)
+            #endif
+            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tokenURL.path)
+            try preferences.save(value)
+        } else {
+            // Only remove stored credentials on explicit logout, 401 expiry, or server switch.
+            if manager.fileExists(atPath: tokenURL.path) { try manager.removeItem(at: tokenURL) }
+            try preferences.save(value)
+        }
     }
 }

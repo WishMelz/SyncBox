@@ -18,6 +18,9 @@ class WindowsTrayController extends WindowListener with TrayListener {
 
   bool _compact = false;
   bool _exiting = false;
+  bool _disposed = false;
+
+  static void disposeIfInitialized() => _instance?.dispose();
 
   static Future<void> initialize() async {
     if (!Platform.isWindows || _instance != null) return;
@@ -115,18 +118,30 @@ class WindowsTrayController extends WindowListener with TrayListener {
   }
 
   Future<void> quit() async {
+    if (_exiting) return;
     _exiting = true;
     await windowManager.setPreventClose(false);
-    await trayManager.destroy();
+    await _destroyAndCleanup();
     await windowManager.close();
+  }
+
+  Future<void> _destroyAndCleanup() async {
+    if (_disposed) return;
+    _disposed = true;
+    windowManager.removeListener(this);
+    trayManager.removeListener(this);
+    if (identical(_instance, this)) _instance = null;
+    await trayManager.destroy();
   }
 
   bool get isCompact => _compact;
 
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     windowManager.removeListener(this);
     trayManager.removeListener(this);
+    if (identical(_instance, this)) _instance = null;
     unawaited(trayManager.destroy());
-    _instance = null;
   }
 }

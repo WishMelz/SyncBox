@@ -3,7 +3,7 @@ import { Download, FileText, Image as ImageIcon, LoaderCircle } from 'lucide-rea
 import { MessageImage } from './message-image';
 import { AttachmentGalleryViewer } from './attachment-gallery-viewer';
 import { formatBytes } from '@/lib/attachments';
-import { attachmentBlob } from '@/services/attachments';
+import { attachmentDownloads } from '@/lib/attachment-download';
 import type { Attachment } from '@/services/messages';
 import { HighlightText } from '@/components/ui/highlight-text';
 
@@ -89,54 +89,34 @@ function AttachmentItem({
   compactImage?: boolean;
   onPreview?: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
+  const path = `/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(file.id)}`;
+  const [busy, setBusy] = useState(() => attachmentDownloads.isDownloading(token, path));
   const [error, setError] = useState('');
-  const pending = useRef<AbortController | null>(null);
-  const downloads = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  useEffect(
-    () => () => {
-      pending.current?.abort();
-      downloads.current.forEach((timer, url) => {
-        clearTimeout(timer);
-        URL.revokeObjectURL(url);
-      });
-    },
-    [],
-  );
-  const path = `/messages/${messageId}/attachments/${file.id}`;
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    setBusy(attachmentDownloads.isDownloading(token, path));
+    const unsubscribe = attachmentDownloads.subscribe(token, path, () => {
+      if (mounted.current) {
+        setBusy(attachmentDownloads.isDownloading(token, path));
+      }
+    });
+    return () => {
+      mounted.current = false;
+      unsubscribe();
+    };
+  }, [token, path]);
   async function download() {
-    if (pending.current) return;
-    const controller = new AbortController();
-    pending.current = controller;
+    if (attachmentDownloads.isDownloading(token, path)) return;
     setBusy(true);
     setError('');
     try {
-      const blob = await attachmentBlob(token, path, controller.signal);
-      if (controller.signal.aborted) return;
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = file.name;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      downloads.current.set(
-        url,
-        setTimeout(() => {
-          URL.revokeObjectURL(url);
-          downloads.current.delete(url);
-        }, 30000),
-      );
-    } catch (error) {
-      if (!controller.signal.aborted) {
+      await attachmentDownloads.download(token, path, file.name);
+    } catch (downloadError) {
+      if (mounted.current) {
         setError('下载失败，请再次点击下载。');
-        onError(error);
       }
-    } finally {
-      if (!controller.signal.aborted) {
-        pending.current = null;
-        setBusy(false);
-      }
+      onError(downloadError);
     }
   }
   if (compactImage) {

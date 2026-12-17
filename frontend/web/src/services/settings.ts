@@ -1,4 +1,4 @@
-import { apiRequest } from './api';
+import { ApiError, apiRequest } from './api';
 export interface Settings {
   cleanup: {
     enabled: boolean;
@@ -15,7 +15,8 @@ export interface SecurityInput {
   code?: string;
 }
 export const settingsApi = {
-  get: (token: string) => apiRequest<Settings>('/settings', { token }),
+  get: (token: string, signal?: AbortSignal) =>
+    apiRequest<Settings>('/settings', { token, ...(signal ? { signal } : {}) }),
   cleanup: (token: string, enabled: boolean, idleDays: number) =>
     apiRequest<Settings>('/settings/cleanup', {
       token,
@@ -41,7 +42,18 @@ export const settingsApi = {
     const response = await fetch('/api/v1/settings/backup', {
       headers: { Accept: 'application/x-sqlite3', Authorization: `Bearer ${token}` },
     });
-    if (!response.ok) throw new Error('备份下载失败，请重试。');
+    if (!response.ok) {
+      const data = await response.json().catch(() => null);
+      throw new ApiError(
+        response.status,
+        response.status === 401
+          ? '登录已过期，请重新登录。'
+          : Array.isArray(data?.message)
+            ? data.message.join('; ')
+            : (data?.message ?? '备份下载失败，请重试。'),
+        data?.code,
+      );
+    }
     const blob = await response.blob();
     const expected = response.headers.get('X-SyncBox-Backup-SHA256')?.toLowerCase();
     if (!expected) throw new Error('备份缺少完整性校验信息，未保存文件。');

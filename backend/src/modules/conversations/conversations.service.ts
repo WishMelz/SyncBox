@@ -1,18 +1,8 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { DatabaseService } from '../../database/database.service';
+import { canUseFts, ftsQuery } from '../../database/search';
 
-function ftsQuery(value: string) {
-  return value
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((term) => `"${term.replaceAll('"', '""')}"*`)
-    .join(' AND ');
-}
-function canUseFts(value: string) {
-  return /[\p{L}\p{N}]/u.test(value) && !/[\%_]/.test(value);
-}
 @Injectable()
 export class ConversationsService {
   constructor(private readonly db: DatabaseService) {}
@@ -34,13 +24,20 @@ export class ConversationsService {
     return { ...rows[0], isPinned: !!rows[0].isPinned };
   }
   async list(userId: string, q: string, page: number, pageSize: number) {
-    const term = '%' + q.replace(/[\\%_]/g, '\\$&') + '%';
-    const where = canUseFts(q)
-      ? "c.user_id = ? AND (c.title LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.id IN (SELECT message_id FROM message_search WHERE message_search MATCH ?)))"
-      : "c.user_id = ? AND (c.title LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND (m.annotation LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM message_attachments a WHERE a.message_id=m.id AND a.name LIKE ? ESCAPE '\\'))))";
-    const searchArgs = canUseFts(q)
-      ? [userId, term, ftsQuery(q)]
-      : [userId, term, term, term, term];
+    let where = 'c.user_id = ?';
+    let searchArgs: unknown[] = [userId];
+    if (q) {
+      const term = '%' + q.replace(/[\\%_]/g, '\\$&') + '%';
+      if (canUseFts(q)) {
+        where =
+          "c.user_id = ? AND (c.title LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.id IN (SELECT message_id FROM message_search WHERE message_search MATCH ?)))";
+        searchArgs = [userId, term, ftsQuery(q)];
+      } else {
+        where =
+          "c.user_id = ? AND (c.title LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND (m.title LIKE ? ESCAPE '\\' OR m.annotation LIKE ? ESCAPE '\\' OR m.content LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM message_attachments a WHERE a.message_id=m.id AND a.name LIKE ? ESCAPE '\\'))))";
+        searchArgs = [userId, term, term, term, term, term];
+      }
+    }
     return this.db.transaction(async (manager) => {
       const [count] = await manager.query(
         `SELECT COUNT(*) AS total FROM conversations c WHERE ${where}`,

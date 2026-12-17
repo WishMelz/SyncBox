@@ -170,9 +170,7 @@ private struct FileCenterRow: View {
     @State private var expanded = false
 
     private var formattedDate: String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = formatter.date(from: item.createdAt) else { return item.createdAt }
+        guard let date = MessagePresentation.date(item.createdAt) else { return item.createdAt }
         return date.formatted(date: .abbreviated, time: .shortened)
     }
 

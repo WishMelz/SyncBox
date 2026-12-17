@@ -162,6 +162,11 @@ test('cleanup preserves messages, tracks real reads, handles old images, and is 
     sent.attachments[0].id,
   ]);
   assert.equal(await service.cleanup(now), 1);
+  // Running cleanup when nothing expires must preserve the last non-zero cleanup record.
+  assert.equal(await service.cleanup(now + 1000), 0);
+  const afterNoop = (await api.get('/api/v1/settings').set(auth).expect(200)).body;
+  assert.equal(afterNoop.cleanup.lastRunAt, now);
+  assert.equal(afterNoop.cleanup.lastDeletedCount, 1);
   await api
     .patch('/api/v1/settings/cleanup')
     .set(auth)

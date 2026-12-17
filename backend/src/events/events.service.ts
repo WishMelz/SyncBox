@@ -16,6 +16,8 @@ export interface SyncStreamEntry {
   close: () => void;
 }
 
+export const MAX_STREAMS_PER_USER = 20;
+
 @Injectable()
 export class EventBus {
   private readonly emitter = new EventEmitter();
@@ -35,6 +37,21 @@ export class EventBus {
   }
 
   registerStream(entry: SyncStreamEntry) {
+    const userStreams: SyncStreamEntry[] = [];
+    for (const existing of this.streams) {
+      if (existing.userId === entry.userId) userStreams.push(existing);
+    }
+    const overflow = userStreams.length - MAX_STREAMS_PER_USER + 1;
+    for (let i = 0; i < overflow; i++) {
+      const oldest = userStreams[i];
+      if (!oldest) break;
+      this.streams.delete(oldest);
+      try {
+        oldest.close();
+      } catch {
+        /* Ignore close errors while evicting stale connections. */
+      }
+    }
     this.streams.add(entry);
     return () => {
       this.streams.delete(entry);

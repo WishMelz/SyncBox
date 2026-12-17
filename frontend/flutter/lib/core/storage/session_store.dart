@@ -48,10 +48,15 @@ class SecureSessionStore implements SessionStore {
   @override
   Future<Map<String, dynamic>?> read() async {
     final raw = await _storage.read(key: _key);
-    if (raw == null) return null;
+    if (raw == null || raw.isEmpty) return null;
     try {
-      return jsonDecode(raw) as Map<String, dynamic>;
-    } catch (_) {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+      await clear();
+      return null;
+    } on FormatException {
       await clear();
       return null;
     }

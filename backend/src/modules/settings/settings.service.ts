@@ -115,11 +115,11 @@ export class SettingsService implements OnModuleInit, OnModuleDestroy {
           await m.query('DELETE FROM message_images WHERE message_id=?', [i.message_id]);
         }
         const count = attachments.length + images.length;
-        await m.query(
-          'UPDATE user_settings SET last_cleanup_at=?,last_cleanup_count=? WHERE user_id=?',
-          [now, count, s.user_id],
-        );
         if (count > 0) {
+          await m.query(
+            'UPDATE user_settings SET last_cleanup_at=?,last_cleanup_count=? WHERE user_id=?',
+            [now, count, s.user_id],
+          );
           affectedByUser.set(s.user_id, conversationIds);
         }
         total += count;
@@ -160,17 +160,22 @@ export class SettingsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async beginTwoFactor(userId: string, token: string, dto: SecurityDto, ip = 'unknown') {
-    return this.runWithSecurityRateLimit(userId, ip, () =>
-      this.db.transaction(async (m) => {
+    const sessionHash = digest(token);
+    return this.runWithSecurityRateLimit(userId, ip, async () => {
+      const [preUser] = await this.db.query('SELECT * FROM users WHERE id=?', [userId]);
+      if (!preUser || !(await verifyPassword(dto.password, preUser.password_hash)))
+        throw new UnauthorizedException('密码错误，请重试');
+      if (preUser.totp_secret) throw new ConflictException('两步认证已开启');
+      const secret = newSecret();
+      const pending = JSON.stringify({
+        secret: await sealSecret(secret, dto.password),
+        session: sessionHash,
+      });
+      return this.db.transaction(async (m) => {
         const [u] = await m.query('SELECT * FROM users WHERE id=?', [userId]);
-        if (!u || !(await verifyPassword(dto.password, u.password_hash)))
+        if (!u || u.password_hash !== preUser.password_hash)
           throw new UnauthorizedException('密码错误，请重试');
         if (u.totp_secret) throw new ConflictException('两步认证已开启');
-        const secret = newSecret();
-        const pending = JSON.stringify({
-          secret: await sealSecret(secret, dto.password),
-          session: digest(token),
-        });
         await m.query('UPDATE users SET totp_pending=?,totp_pending_until=? WHERE id=?', [
           pending,
           Date.now() + 10 * 60000,
@@ -181,68 +186,83 @@ export class SettingsService implements OnModuleInit, OnModuleDestroy {
           otpauthUri: `otpauth://totp/${encodeURIComponent('SyncBox:' + u.username)}?secret=${secret}&issuer=SyncBox&algorithm=SHA1&digits=6&period=30`,
           expiresIn: 600,
         };
-      }),
-    );
+      });
+    });
   }
 
   async enableTwoFactor(userId: string, token: string, dto: SecurityDto, ip = 'unknown') {
     const keepHash = digest(token);
-    const result = await this.runWithSecurityRateLimit(userId, ip, () =>
-      this.db.transaction(async (m) => {
+    const result = await this.runWithSecurityRateLimit(userId, ip, async () => {
+      const [preUser] = await this.db.query('SELECT * FROM users WHERE id=?', [userId]);
+      if (!preUser || !(await verifyPassword(dto.password, preUser.password_hash)))
+        throw new UnauthorizedException('密码错误，请重试');
+      if (preUser.totp_secret) throw new ConflictException('两步认证已开启');
+      if (!preUser.totp_pending || preUser.totp_pending_until < Date.now())
+        throw new BadRequestException('设置已过期，请重新开始');
+      const prePending = JSON.parse(preUser.totp_pending);
+      if (prePending.session !== keepHash)
+        throw new BadRequestException('请在发起设置的设备上完成验证');
+      let plainSecret: string;
+      try {
+        plainSecret = await openSecret(prePending.secret, dto.password);
+      } catch {
+        throw new UnauthorizedException('密码错误，请重试');
+      }
+      return this.db.transaction(async (m) => {
         const [u] = await m.query('SELECT * FROM users WHERE id=?', [userId]);
-        if (!u || !(await verifyPassword(dto.password, u.password_hash)))
+        if (!u || u.password_hash !== preUser.password_hash)
           throw new UnauthorizedException('密码错误，请重试');
         if (u.totp_secret) throw new ConflictException('两步认证已开启');
-        if (!u.totp_pending || u.totp_pending_until < Date.now())
+        if (
+          !u.totp_pending ||
+          u.totp_pending !== preUser.totp_pending ||
+          u.totp_pending_until < Date.now()
+        )
           throw new BadRequestException('设置已过期，请重新开始');
-        const pending = JSON.parse(u.totp_pending);
-        if (pending.session !== keepHash)
-          throw new BadRequestException('请在发起设置的设备上完成验证');
-        const counter = matchCounter(
-          await openSecret(pending.secret, dto.password),
-          dto.code ?? '',
-          -1,
-        );
+        const counter = matchCounter(plainSecret, dto.code ?? '', -1);
         if (counter === null) throw new BadRequestException('动态码不正确，请检查验证器及设备时间');
         const codes = Array.from({ length: 8 }, () =>
           randomBytes(10).toString('hex').match(/.{5}/g)!.join('-'),
         );
         await m.query(
           'UPDATE users SET totp_secret=?,totp_last_counter=?,recovery_hashes=?,totp_pending=NULL,totp_pending_until=NULL WHERE id=?',
-          [pending.secret, counter, JSON.stringify(codes.map(recoveryHash)), userId],
+          [prePending.secret, counter, JSON.stringify(codes.map(recoveryHash)), userId],
         );
         await m.query('DELETE FROM sessions WHERE user_id=? AND token_hash<>?', [userId, keepHash]);
         return { recoveryCodes: codes };
-      }),
-    );
+      });
+    });
     this.events.revokeOtherSessions(userId, keepHash);
     return result;
   }
 
   async disableTwoFactor(userId: string, token: string, dto: SecurityDto, ip = 'unknown') {
     const keepHash = digest(token);
-    await this.runWithSecurityRateLimit(userId, ip, () =>
-      this.db.transaction(async (m) => {
-        await this.auth.verifySecurity(m, userId, dto.password, dto.code);
+    await this.runWithSecurityRateLimit(userId, ip, async () => {
+      const proof = await this.auth.prepareSecurityVerification(userId, dto.password, dto.code);
+      await this.db.transaction(async (m) => {
+        await this.auth.consumeSecurityProof(m, proof, dto.code);
         await m.query(
           'UPDATE users SET totp_secret=NULL,totp_pending=NULL,totp_pending_until=NULL,recovery_hashes=NULL,totp_last_counter=-1 WHERE id=?',
           [userId],
         );
         await m.query('DELETE FROM sessions WHERE user_id=? AND token_hash<>?', [userId, keepHash]);
-      }),
-    );
+      });
+    });
     this.events.revokeOtherSessions(userId, keepHash);
     return this.get(userId);
   }
 
   async reset(userId: string, dto: ResetDto, ip = 'unknown') {
-    await this.runWithSecurityRateLimit(userId, ip, () =>
-      this.db.transaction(async (m) => {
-        await this.auth.verifySecurity(m, userId, dto.password, dto.code);
+    await this.runWithSecurityRateLimit(userId, ip, async () => {
+      const proof = await this.auth.prepareSecurityVerification(userId, dto.password, dto.code);
+      await this.db.transaction(async (m) => {
+        await this.auth.consumeSecurityProof(m, proof, dto.code);
         // Foreign keys cascade to all live application data. External backups are untouched.
         await m.query('DELETE FROM users WHERE id=?', [userId]);
-      }),
-    );
+      });
+    });
+    this.auth.clearSessionCache();
     this.events.revokeUser(userId);
     this.presence.clear();
     await this.compact(true);

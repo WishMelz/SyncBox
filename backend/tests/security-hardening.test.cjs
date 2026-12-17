@@ -14,6 +14,10 @@ process.env.NODE_ENV = 'test';
 const { AppModule } = require('../dist/app.module');
 const { configureApp } = require('../dist/app.setup');
 const { SettingsService } = require('../dist/modules/settings/settings.service');
+const {
+  SecurityRateLimitService,
+} = require('../dist/modules/settings/security-rate-limit.service');
+const { MAX_STREAMS_PER_USER } = require('../dist/events/events.service');
 const { totp } = require('../dist/modules/auth/totp');
 
 async function createApp(t, envOverrides = {}) {
@@ -364,4 +368,71 @@ test('SSE events cover message edit/delete, markRead, conversation delete, clean
   assert.match(delEvents.text, /"scope":"messages"/);
 
   await reader.cancel();
+});
+
+test('security headers, SSE per-user connection cap, and bounded rate-limit map', async (t) => {
+  const app = await createApp(t);
+  await app.listen(0, '127.0.0.1');
+  const controllers = [];
+  t.after(async () => {
+    for (const c of controllers) c.abort();
+    app.getHttpServer().closeAllConnections();
+  });
+
+  const baseUrl = await app.getUrl();
+  const api = request(app.getHttpServer());
+
+  // Security headers on API endpoints + x-powered-by disabled.
+  const health = await api.get('/api/v1/health').expect(200);
+  assert.equal(health.headers['x-powered-by'], undefined);
+  assert.equal(health.headers['x-content-type-options'], 'nosniff');
+  assert.equal(health.headers['x-frame-options'], 'DENY');
+  assert.equal(health.headers['referrer-policy'], 'same-origin');
+  assert.equal(health.headers['cache-control'], 'no-store');
+
+  // SSE per-user cap: opening MAX_STREAMS_PER_USER + 1 streams evicts the oldest stream.
+  const session = (
+    await api
+      .post('/api/v1/auth/setup')
+      .send({ username: 'sse-cap', password: 'Cap-Password-2026' })
+      .expect(201)
+  ).body;
+  const auth = { Authorization: `Bearer ${session.accessToken}` };
+
+  const readers = [];
+  for (let i = 0; i < MAX_STREAMS_PER_USER + 1; i++) {
+    const controller = new AbortController();
+    controllers.push(controller);
+    const stream = await fetch(`${baseUrl}/api/v1/events`, {
+      headers: auth,
+      signal: controller.signal,
+    });
+    assert.equal(stream.status, 200);
+    const reader = stream.body.getReader();
+    await readEventUntil(reader, (txt) => txt.includes('retry:'));
+    readers.push(reader);
+  }
+
+  // The oldest stream (#0) must be closed by eviction.
+  const evicted = await readEventUntil(readers[0], () => false);
+  assert.equal(evicted.done, true);
+
+  // The newest stream still receives events.
+  const conv = (
+    await api.post('/api/v1/conversations').set(auth).send({ title: 'AfterCap' }).expect(201)
+  ).body;
+  const latest = await readEventUntil(readers.at(-1), (txt) => txt.includes(conv.id));
+  assert.equal(latest.done, false);
+
+  for (const r of readers) {
+    await r.cancel().catch(() => undefined);
+  }
+
+  // Rate-limit Map stays bounded even under high-cardinality IP flood.
+  const rateLimit = new SecurityRateLimitService();
+  const now = Date.now();
+  for (let i = 0; i < 10_500; i++) {
+    rateLimit.recordFailure('u1', `10.0.${Math.floor(i / 256)}.${i % 256}`, now);
+  }
+  assert.ok(rateLimit.failures.size <= 10_000);
 });

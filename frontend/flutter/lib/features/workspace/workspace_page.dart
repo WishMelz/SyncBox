@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../connection/connection_controller.dart';
+import '../../core/network/api_client.dart';
 import 'workspace_controller.dart';
 import 'workspace_repository.dart';
 import 'widgets/conversation_list.dart';
@@ -36,25 +37,44 @@ class _WorkspacePageState extends State<WorkspacePage>
     controller.setSettingsOpen(section == 1);
   }
 
+  void _onConnectionChanged() {
+    if (controller.currentDeviceId != widget.connection.deviceId) {
+      controller.currentDeviceId = widget.connection.deviceId;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
     controller = WorkspaceController(
       WorkspaceRepository(widget.connection.api!),
       onExpired: widget.connection.expire,
+      onSynced: widget.connection.syncPendingSession,
     );
     WidgetsBinding.instance.addObserver(this);
+    widget.connection.addListener(_onConnectionChanged);
     controller.currentDeviceId = widget.connection.deviceId;
     controller.start();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (widget.connection.platform == 'windows') {
+      // Keep SSE and polling active while the Windows window is unfocused or
+      // hidden in the system tray; stop only when the app is actually exiting.
+      if (state == AppLifecycleState.detached) {
+        controller.setActive(false);
+      } else {
+        controller.setActive(true);
+      }
+      return;
+    }
     controller.setActive(state == AppLifecycleState.resumed);
   }
 
   @override
   void dispose() {
+    widget.connection.removeListener(_onConnectionChanged);
     WidgetsBinding.instance.removeObserver(this);
     controller.dispose();
     super.dispose();
@@ -127,57 +147,31 @@ class _WorkspacePageState extends State<WorkspacePage>
   }
 
   Future<void> devices() async {
+    final api = widget.connection.api;
+    if (api == null) return;
     controller.setDevicesOpen(true);
     try {
-      final data = await widget.connection.api!.request('/devices') as List;
+      final initialRevision = controller.devicesRevision;
+      final data = await api.request('/devices') as List<dynamic>;
       if (!mounted) return;
       await showDialog<void>(
         context: context,
-        builder: (context) => AlertDialog(
-          title: const Text('我的设备'),
-          content: SizedBox(
-            width: 400,
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                for (final d in data)
-                  ListTile(
-                    leading: Icon(
-                      d['online'] == true
-                          ? Icons.circle
-                          : Icons.circle_outlined,
-                      size: 14,
-                      color: d['online'] == true
-                          ? Theme.of(context).colorScheme.primary
-                          : Theme.of(context).colorScheme.outline,
-                    ),
-                    title: Text(
-                      '${d['name']}${d['id'] == widget.connection.deviceId ? ' · 当前设备' : ''}',
-                    ),
-                    subtitle: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          '${d['platform'] as String} · ${d['online'] == true ? '在线' : '离线'}',
-                        ),
-                        SelectableText(
-                          d['id'] as String,
-                          style: Theme.of(context).textTheme.bodySmall,
-                        ),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('关闭'),
-            ),
-          ],
+        builder: (context) => _DevicesDialog(
+          connection: widget.connection,
+          workspace: controller,
+          initialDevices: data,
+          initialRevision: initialRevision,
         ),
       );
+    } on ApiException catch (e) {
+      if (e.status == 401) {
+        await widget.connection.expire();
+        return;
+      }
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('读取设备失败，请重试')));
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -403,4 +397,139 @@ class _WorkspacePageState extends State<WorkspacePage>
         ? list
         : detail;
   }
+}
+
+class _DevicesDialog extends StatefulWidget {
+  const _DevicesDialog({
+    required this.connection,
+    required this.workspace,
+    required this.initialDevices,
+    required this.initialRevision,
+  });
+
+  final ConnectionController connection;
+  final WorkspaceController workspace;
+  final List<dynamic> initialDevices;
+  final int initialRevision;
+
+  @override
+  State<_DevicesDialog> createState() => _DevicesDialogState();
+}
+
+class _DevicesDialogState extends State<_DevicesDialog> {
+  late List<dynamic> _devices = widget.initialDevices;
+  late int _revision = widget.initialRevision;
+  bool _reloading = false;
+  bool _pendingReload = false;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.workspace.addListener(_onWorkspaceChanged);
+    if (widget.workspace.devicesRevision != _revision) {
+      _revision = widget.workspace.devicesRevision;
+      unawaited(_reload());
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.workspace.removeListener(_onWorkspaceChanged);
+    super.dispose();
+  }
+
+  void _onWorkspaceChanged() {
+    if (!mounted) return;
+    if (widget.workspace.devicesRevision != _revision) {
+      _revision = widget.workspace.devicesRevision;
+      unawaited(_reload());
+    }
+  }
+
+  Future<void> _reload() async {
+    if (_reloading) {
+      _pendingReload = true;
+      return;
+    }
+    final api = widget.connection.api;
+    if (api == null) return;
+    _reloading = true;
+    if (mounted) setState(() {});
+    try {
+      final next = await api.request('/devices') as List<dynamic>;
+      if (!mounted) return;
+      setState(() => _devices = next);
+    } on ApiException catch (e) {
+      if (e.status == 401) {
+        if (mounted) Navigator.pop(context);
+        await widget.connection.expire();
+      }
+    } catch (_) {
+      // Retain the last known list on transient refresh failures.
+    } finally {
+      _reloading = false;
+      if (mounted) setState(() {});
+      if (_pendingReload && mounted) {
+        _pendingReload = false;
+        unawaited(_reload());
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: widget.connection,
+    builder: (context, _) => AlertDialog(
+      title: const Text('我的设备'),
+      content: SizedBox(
+        width: 400,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_reloading) const LinearProgressIndicator(minHeight: 2),
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  for (final d in _devices)
+                    ListTile(
+                      leading: Icon(
+                        d['online'] == true
+                            ? Icons.circle
+                            : Icons.circle_outlined,
+                        size: 14,
+                        color: d['online'] == true
+                            ? Theme.of(context).colorScheme.primary
+                            : Theme.of(context).colorScheme.outline,
+                      ),
+                      title: Text(
+                        '${d['name']}${d['id'] == widget.connection.deviceId ? ' · 当前设备' : ''}',
+                      ),
+                      subtitle: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${d['platform'] as String} · ${d['online'] == true ? '在线' : '离线'}',
+                          ),
+                          SelectableText(
+                            d['id'] as String,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('关闭'),
+        ),
+      ],
+    ),
+  );
 }

@@ -6,6 +6,7 @@ import {
 } from './attachments';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { DatabaseService } from '../../database/database.service';
+import { canUseFts, ftsQuery } from '../../database/search';
 import { randomUUID } from 'node:crypto';
 import sharp from 'sharp';
 import { CreateMessageDto, ListFilesDto, ListMessagesDto, UpdateMessageDto } from './messages.dto';
@@ -62,19 +63,6 @@ const serialize = (row: MessageRow) => ({
       }
     : null,
 });
-
-function ftsQuery(value: string) {
-  return value
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .map((term) => `"${term.replaceAll('"', '""')}"*`)
-    .join(' AND ');
-}
-
-function canUseFts(value: string) {
-  return /[\p{L}\p{N}]/u.test(value) && !/[\%_]/.test(value);
-}
 
 @Injectable()
 export class MessagesService {
@@ -371,6 +359,24 @@ export class MessagesService {
     if (!rows[0]) throw new NotFoundException('消息不存在');
     return serialize(rows[0]);
   }
+  private async findExistingByClientId(userId: string, clientId?: string) {
+    if (!clientId) return null;
+    const existing = await this.db.query(
+      'SELECT id FROM messages WHERE user_id=? AND client_id=? LIMIT 1',
+      [userId, clientId],
+    );
+    if (!existing[0]) return null;
+    return this.detail(userId, existing[0].id as string);
+  }
+
+  private async assertConversationExists(userId: string, conversationId: string) {
+    const owned = await this.db.query('SELECT id FROM conversations WHERE id=? AND user_id=?', [
+      conversationId,
+      userId,
+    ]);
+    if (!owned[0]) throw new NotFoundException('会话不存在');
+  }
+
   async createAttachments(
     userId: string,
     conversationId: string,
@@ -380,6 +386,9 @@ export class MessagesService {
     deviceId?: string | null,
     clientId?: string,
   ) {
+    await this.assertConversationExists(userId, conversationId);
+    const existing = await this.findExistingByClientId(userId, clientId);
+    if (existing) return existing;
     const attachments = await prepareAttachments(files, names);
     const text = content.trim() || '[附件] ' + attachments.map((f) => f.name).join('、');
     return this.create(
@@ -416,6 +425,9 @@ export class MessagesService {
     deviceId?: string | null,
     clientId?: string,
   ) {
+    await this.assertConversationExists(userId, conversationId);
+    const existing = await this.findExistingByClientId(userId, clientId);
+    if (existing) return existing;
     if (!file?.buffer?.length) throw new BadRequestException('请选择图片');
     let image: ImageUpload;
     try {

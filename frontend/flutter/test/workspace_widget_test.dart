@@ -161,4 +161,132 @@ void main() {
       c.dispose();
     });
   }
+
+  testWidgets(
+    'windows tray hidden lifecycle keeps SSE active while detached stops it',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final eventClients = <_TestEventClient>[];
+      final api = ApiClient(
+        Uri.parse('https://example.com'),
+        client: MockClient(
+          (_) async => http.Response('{"items":[],"page":1,"totalPages":0}', 200),
+        ),
+        eventClientFactory: () {
+          final client = _TestEventClient();
+          eventClients.add(client);
+          return client;
+        },
+      )..token = 'token';
+      final c = ConnectionController(store: MemoryStore(), platform: 'windows')
+        ..api = api
+        ..stage = ConnectionStage.workspace;
+      await tester.pumpWidget(SyncBoxApp(connection: c));
+      await tester.pumpAndSettle();
+      expect(eventClients.length, 1);
+      expect(eventClients.single.closed, false);
+
+      // Hiding to tray triggers inactive/hidden; Windows must stay active.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      expect(eventClients.length, 1);
+      expect(eventClients.single.closed, false);
+
+      // Exiting (detached) stops background sync.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.detached);
+      await tester.pump();
+      expect(eventClients.single.closed, true);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      c.dispose();
+      api.close();
+    },
+  );
+
+  testWidgets('devices dialog reloads when devices SSE event arrives', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final events = _TestEventClient();
+    var secondOnline = false;
+    final api = ApiClient(
+      Uri.parse('https://example.com'),
+      client: MockClient((r) async {
+        if (r.url.path.endsWith('/devices')) {
+          return http.Response(
+            jsonEncode([
+              {
+                'id': 'd1',
+                'name': 'Desktop',
+                'platform': 'windows',
+                'online': true,
+              },
+              {
+                'id': 'd2',
+                'name': 'Phone',
+                'platform': 'android',
+                'online': secondOnline,
+              },
+            ]),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        return http.Response('{"items":[],"page":1,"totalPages":0}', 200);
+      }),
+      eventClientFactory: () => events,
+    )..token = 'token';
+    final c = ConnectionController(store: MemoryStore(), platform: 'windows')
+      ..api = api
+      ..stage = ConnectionStage.workspace;
+    await tester.pumpWidget(SyncBoxApp(connection: c));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('我的设备'));
+    await tester.pumpAndSettle();
+    expect(find.text('android · 离线'), findsOneWidget);
+
+    secondOnline = true;
+    events.bytes.add(
+      utf8.encode(
+        'event: sync\ndata: {"type":"invalidate","scope":"devices"}\n\n',
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+    expect(find.text('android · 在线'), findsOneWidget);
+
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+    c.dispose();
+    api.close();
+  });
+}
+
+class _TestEventClient extends http.BaseClient {
+  final bytes = StreamController<List<int>>();
+  bool closed = false;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async =>
+      http.StreamedResponse(
+        bytes.stream,
+        200,
+        headers: {'content-type': 'text/event-stream'},
+      );
+
+  @override
+  void close() {
+    closed = true;
+    unawaited(bytes.close());
+  }
 }

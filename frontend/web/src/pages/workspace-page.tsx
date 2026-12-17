@@ -1,7 +1,6 @@
 import {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -11,6 +10,7 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  MonitorSmartphone,
   Pencil,
   Pin,
   Plus,
@@ -21,7 +21,10 @@ import {
 import { ActionMenu } from '@/components/ui/action-menu';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/confirm-dialog';
-import { MobileWorkspaceNav } from '@/components/layout/mobile-workspace-nav';
+import {
+  MobileWorkspaceNav,
+  type MobileWorkspaceTab,
+} from '@/components/layout/mobile-workspace-nav';
 import { AnnotationDialog } from '@/components/chat/annotation-dialog';
 import { FavoritesPanel } from '@/components/chat/favorites-panel';
 import { FilesPanel } from '@/components/chat/files-panel';
@@ -29,7 +32,7 @@ import { VirtualMessageFeed } from '@/components/chat/virtual-message-feed';
 import { SettingsPanel } from '@/components/settings/settings-panel';
 import { ConversationSidebar } from '@/components/workspace/conversation-sidebar';
 import { MessageComposer } from '@/components/workspace/message-composer';
-import { DevicesDialog } from '@/components/workspace/devices-dialog';
+import { DevicesDialog, isDeviceOnline } from '@/components/workspace/devices-dialog';
 import { validateAttachments } from '@/lib/attachments';
 import { mediaCache } from '@/lib/media-cache';
 import { SendAttempts } from '@/lib/send-attempts';
@@ -48,10 +51,12 @@ export function WorkspacePage({
   session,
   onLogout,
   onExpired,
+  onConnected,
 }: {
   session: Session;
   onLogout: () => Promise<void>;
   onExpired: () => void;
+  onConnected?: () => void;
 }) {
   const token = session.accessToken;
   const [dialogTarget, setDialogTarget] = useState<Conversation | null>(null);
@@ -103,9 +108,13 @@ export function WorkspacePage({
   const [dialog, setDialog] = useState<'create' | 'rename' | 'delete' | 'devices' | null>(null),
     [name, setName] = useState(''),
     [devices, setDevices] = useState<Device[]>([]),
+    [devicesLoaded, setDevicesLoaded] = useState(false),
+    [devicesLoading, setDevicesLoading] = useState(false),
+    [deviceNow, setDeviceNow] = useState(() => Date.now()),
     [deviceEdit, setDeviceEdit] = useState<string | null>(null),
     [deviceName, setDeviceName] = useState('');
   const [deviceToRemove, setDeviceToRemove] = useState<Device | null>(null);
+  const mobileInitialSelectChecked = useRef(false);
   const [attachments, setAttachments] = useState<Record<string, File[]>>({});
   const [sendNotices, setSendNotices] = useState<Record<string, { text: string; failed: boolean }>>(
     {},
@@ -127,12 +136,6 @@ export function WorkspacePage({
   const imageInput = useRef<HTMLInputElement>(null);
   const messageInput = useRef<HTMLTextAreaElement>(null);
   const messageSearchInput = useRef<HTMLInputElement>(null);
-  useLayoutEffect(() => {
-    const input = messageInput.current;
-    if (!input) return;
-    input.style.height = 'auto';
-    input.style.height = `${Math.min(input.scrollHeight, 180)}px`;
-  }, [selected?.id, drafts[selected?.id ?? '']]);
   useEffect(() => {
     if (messageSearchOpen) messageSearchInput.current?.focus();
   }, [messageSearchOpen]);
@@ -219,7 +222,14 @@ export function WorkspacePage({
         }
       } catch (e) {
         if (selectedRef.current === id) {
-          if (e instanceof ApiError && e.status === 404) setSelected(null);
+          if (e instanceof ApiError && e.status === 404) {
+            setConversations((prev) => ({
+              ...prev,
+              items: prev.items.filter((item) => item.id !== id),
+              total: Math.max(0, prev.total - 1),
+            }));
+            setSelected(null);
+          }
           setMessageConnected(false);
           setFeedError('消息加载失败，请重试');
           if (e instanceof ApiError && e.status === 401) fail(e);
@@ -259,6 +269,29 @@ export function WorkspacePage({
   refreshRef.current = refresh;
   const loadMessagesRef = useRef(loadMessages);
   loadMessagesRef.current = loadMessages;
+
+  const loadDevices = useCallback(
+    async (options: { surfaceError?: boolean } = {}) => {
+      setDevicesLoading(true);
+      try {
+        const list = await devicesApi.list(token);
+        setDevices(list);
+        setDevicesLoaded(true);
+        setDeviceNow(Date.now());
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 401) {
+          fail(e);
+        } else if (options.surfaceError) {
+          fail(e);
+        }
+      } finally {
+        setDevicesLoading(false);
+      }
+    },
+    [token, fail],
+  );
+  const loadDevicesRef = useRef(loadDevices);
+  loadDevicesRef.current = loadDevices;
 
   const applySingleMessageEvents = useCallback(
     async (targetConversationId: string, messageIds: string[]) => {
@@ -334,19 +367,14 @@ export function WorkspacePage({
       if (plan.refreshFiles) {
         setFilesSyncRevision((value) => value + 1);
       }
-      if (plan.refreshDevices) {
-        void devicesApi
-          .list(token)
-          .then(setDevices)
-          .catch((error) => {
-            if (error instanceof ApiError && error.status === 401) fail(error);
-          });
+      if (plan.refreshDevices || batch.scopes.has('devices')) {
+        void loadDevicesRef.current();
       }
       if (plan.refreshSettings) {
         setSettingsSyncRevision((value) => value + 1);
       }
     },
-    [token, applySingleMessageEvents, fail],
+    [applySingleMessageEvents, fail],
   );
 
   const handleReconnect = useCallback(() => {
@@ -359,13 +387,8 @@ export function WorkspacePage({
     if (uiStateRef.current.favoritesOpen) setFavoritesSyncRevision((v) => v + 1);
     if (uiStateRef.current.filesOpen) setFilesSyncRevision((v) => v + 1);
     if (uiStateRef.current.settingsOpen) setSettingsSyncRevision((v) => v + 1);
-    if (uiStateRef.current.devicesOpen) {
-      void devicesApi
-        .list(token)
-        .then(setDevices)
-        .catch(() => undefined);
-    }
-  }, [token, fail]);
+    void loadDevicesRef.current();
+  }, [fail]);
 
   const { sseHealthy } = useSyncEvents({
     token,
@@ -373,6 +396,10 @@ export function WorkspacePage({
     onReconnect: handleReconnect,
     onExpired,
   });
+
+  useEffect(() => {
+    if (sseHealthy) onConnected?.();
+  }, [sseHealthy, onConnected]);
 
   useEffect(() => {
     let active = true;
@@ -399,6 +426,70 @@ export function WorkspacePage({
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [token, query, page, sseHealthy, fail]);
+
+  useEffect(() => {
+    mobileInitialSelectChecked.current = false;
+    setDevicesLoaded(false);
+    void loadDevicesRef.current();
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void loadDevicesRef.current();
+    }, 60_000);
+    const onVisible = () => {
+      if (!document.hidden) void loadDevicesRef.current();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [token]);
+
+  useEffect(() => {
+    if (listLoading || selected || query) return;
+    const items = conversations.items;
+    if (!compact) {
+      if (!items.length) return;
+      const first = items[0];
+      setSelected(first);
+      if ((first.unreadCount ?? 0) > 0) {
+        void conversationsApi
+          .markRead(token, first.id)
+          .then(() => refreshRef.current())
+          .catch(() => undefined);
+      }
+      return;
+    }
+    if (!mobileInitialSelectChecked.current) {
+      mobileInitialSelectChecked.current = true;
+      if (
+        conversations.total === 1 &&
+        items.length === 1 &&
+        !settingsOpen &&
+        !favoritesOpen &&
+        !filesOpen
+      ) {
+        const only = items[0];
+        setSelected(only);
+        if ((only.unreadCount ?? 0) > 0) {
+          void conversationsApi
+            .markRead(token, only.id)
+            .then(() => refreshRef.current())
+            .catch(() => undefined);
+        }
+      }
+    }
+  }, [
+    compact,
+    conversations.items,
+    conversations.total,
+    favoritesOpen,
+    filesOpen,
+    listLoading,
+    query,
+    selected,
+    settingsOpen,
+    token,
+  ]);
 
   useEffect(() => {
     if (!selected) return;
@@ -611,6 +702,7 @@ export function WorkspacePage({
   }
   async function saveDialog(e: FormEvent) {
     e.preventDefault();
+    if (busy) return;
     setBusy(true);
     setError('');
     try {
@@ -636,6 +728,11 @@ export function WorkspacePage({
           delete next[dialogTarget.id];
           return next;
         });
+        setConversations((prev) => ({
+          ...prev,
+          items: prev.items.filter((item) => item.id !== dialogTarget.id),
+          total: Math.max(0, prev.total - 1),
+        }));
         setSelected((current) => (current?.id === dialogTarget.id ? null : current));
       }
       await refresh();
@@ -662,13 +759,8 @@ export function WorkspacePage({
     setDialog('devices');
     setDeviceEdit(null);
     setDeviceToRemove(null);
-    setDevices([]);
     setError('');
-    try {
-      setDevices(await devicesApi.list(token));
-    } catch (e) {
-      fail(e);
-    }
+    await loadDevices({ surfaceError: true });
   }
   async function saveDevice() {
     if (!deviceEdit || !deviceName.trim() || busy) return;
@@ -744,6 +836,12 @@ export function WorkspacePage({
   }
 
   const syncConnected = lastSyncOk && (!selected || messageConnected);
+  const onlineDeviceCount = devices.filter((d) => isDeviceOnline(d, deviceNow)).length;
+  const mobileActiveTab: MobileWorkspaceTab = settingsOpen
+    ? 'settings'
+    : favoritesOpen
+      ? 'favorites'
+      : 'messages';
 
   return (
     <div
@@ -786,13 +884,18 @@ export function WorkspacePage({
         pinBusy={pinBusy}
         connected={syncConnected}
         lastSyncedAt={lastSyncedAt}
+        onlineDeviceCount={onlineDeviceCount}
+        totalDeviceCount={devices.length}
+        devicesLoaded={devicesLoaded}
         onSearchChange={setSearch}
         onPageChange={setPage}
         onSelect={select}
         onCreateConversation={() => {
-          setName(defaultConversationName());
+          setName(conversations.total === 0 ? '同步收件箱' : defaultConversationName());
+          setError('');
           setDialog('create');
         }}
+        onOpenDevices={() => void showDevices()}
         onOpenSettings={() => setSettingsOpen(true)}
         onOpenFavorites={() => setFavoritesOpen(true)}
         onOpenFiles={() => setFilesOpen(true)}
@@ -801,6 +904,7 @@ export function WorkspacePage({
         onRetrySync={() => {
           void refresh().catch(fail);
           void loadMessages('reconcile');
+          void loadDevices();
         }}
         onLogout={() => void onLogout().catch(fail)}
       />
@@ -846,6 +950,7 @@ export function WorkspacePage({
           <>
             <header className="chat-header">
               <button
+                type="button"
                 aria-label="返回会话列表"
                 className="icon-btn mobile-back"
                 onClick={() => setSelected(null)}
@@ -853,22 +958,17 @@ export function WorkspacePage({
                 <ArrowLeft size={20} />
               </button>
               <div className="chat-title-group">
+                {selected.isPinned && (
+                  <Pin size={13} className="conversation-pin shrink-0" aria-hidden="true" />
+                )}
                 <h2>{selected.title}</h2>
-                <button
-                  className="icon-btn"
-                  aria-label="重命名会话"
-                  title="重命名"
-                  onClick={() => {
-                    openConversationDialog('rename', selected);
-                  }}
-                >
-                  <Pencil size={18} />
-                </button>
               </div>
               <button
-                className="icon-btn chat-search-toggle"
+                type="button"
+                className={`icon-btn chat-search-toggle ${messageSearchOpen ? 'active-icon' : ''}`}
                 aria-label={messageSearchOpen ? '收起会话搜索' : '展开会话搜索'}
                 aria-expanded={messageSearchOpen}
+                title="搜索当前会话（Ctrl/Cmd + F）"
                 onClick={() => {
                   if (messageSearchOpen) {
                     setMessageSearch('');
@@ -890,6 +990,24 @@ export function WorkspacePage({
                     onSelect: () => void togglePin(),
                   },
                   {
+                    label: '重命名会话',
+                    icon: <Pencil size={15} />,
+                    onSelect: () => openConversationDialog('rename', selected),
+                    opensDialog: true,
+                  },
+                  ...(compact
+                    ? [
+                        {
+                          label: devicesLoaded
+                            ? `我的设备（${onlineDeviceCount} 台在线）`
+                            : '我的设备',
+                          icon: <MonitorSmartphone size={15} />,
+                          onSelect: () => void showDevices(),
+                          opensDialog: true,
+                        },
+                      ]
+                    : []),
+                  {
                     label: '删除会话',
                     icon: <Trash2 size={15} />,
                     onSelect: () => openConversationDialog('delete', selected),
@@ -903,6 +1021,7 @@ export function WorkspacePage({
               <div className="chat-connection-state" role="status">
                 连接中断，已有内容仍可查看。
                 <button
+                  type="button"
                   onClick={() => {
                     void refresh().catch(fail);
                     void loadMessages('reconcile');
@@ -914,11 +1033,14 @@ export function WorkspacePage({
             )}
             <div className={`chat-search ${messageSearchOpen ? 'search-expanded' : ''}`}>
               <label className="search-box">
-                <Search size={16} />
+                <Search size={15} aria-hidden="true" />
                 <input
                   ref={messageSearchInput}
+                  type="search"
+                  enterKeyHint="search"
+                  spellCheck={false}
                   aria-label="搜索当前会话"
-                  placeholder="搜索消息、批注或文件名…"
+                  placeholder="搜索当前会话中的文案、密钥或批注…"
                   value={messageSearch}
                   onChange={(e) => setMessageSearch(e.target.value)}
                   onKeyDown={(e) => {
@@ -930,20 +1052,21 @@ export function WorkspacePage({
                     }
                   }}
                 />
+                {messageSearch && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="清空会话搜索"
+                    onClick={() => {
+                      setMessageSearch('');
+                      setMessageQuery('');
+                    }}
+                  >
+                    <X size={14} />
+                  </button>
+                )}
               </label>
-              {messageSearch && (
-                <button
-                  className="icon-btn"
-                  aria-label="清空会话搜索"
-                  onClick={() => {
-                    setMessageSearch('');
-                    setMessageQuery('');
-                  }}
-                >
-                  <X size={16} />
-                </button>
-              )}
-              <span>
+              <span aria-live={messageQuery ? 'polite' : undefined}>
                 {messages.total} {messageQuery ? '条结果' : '条消息'}
               </span>
               {messageQuery && messages.total > 0 && (
@@ -989,7 +1112,7 @@ export function WorkspacePage({
                         ? '请稍候，正在获取会话内容。'
                         : messageQuery
                           ? '试试其他关键词，或清空搜索查看全部消息。'
-                          : '发送文字、图片或文件，在其他设备上查看。'}
+                          : '发送文案、密钥或链接，在其他设备上一键复制使用。'}
                   </p>
                   {feedError && (
                     <Button variant="outline" onClick={() => void loadMessages('reconcile')}>
@@ -1050,35 +1173,69 @@ export function WorkspacePage({
           </>
         ) : (
           <div className="welcome-space">
-            <h2>选择一个会话开始</h2>
-            <p>发送文字、图片和文件，在其他设备上继续查看。</p>
-            <Button
-              onClick={() => {
-                setName(defaultConversationName());
-                setDialog('create');
-              }}
-            >
-              <Plus size={17} />
-              新建会话
-            </Button>
+            {listLoading ? (
+              <p role="status">正在加载同步收件箱…</p>
+            ) : !conversations.items.length && !query ? (
+              <div className="mx-auto flex max-w-sm flex-col items-center gap-3 rounded-2xl border border-border bg-card p-8 text-center shadow-sm">
+                <h2>新建你的同步收件箱</h2>
+                <p>在手机与电脑之间极速共享文案、密钥与链接，打开即用、一键复制。</p>
+                <Button
+                  onClick={() => {
+                    setName('同步收件箱');
+                    setError('');
+                    setDialog('create');
+                  }}
+                >
+                  <Plus size={17} />
+                  新建同步收件箱
+                </Button>
+              </div>
+            ) : (
+              <>
+                <h2>选择一个会话开始</h2>
+                <p>在手机与电脑之间极速同步文案、密钥与链接，一键复制即用。</p>
+                <Button
+                  onClick={() => {
+                    setName(defaultConversationName());
+                    setError('');
+                    setDialog('create');
+                  }}
+                >
+                  <Plus size={17} />
+                  新建会话
+                </Button>
+              </>
+            )}
           </div>
         )}
       </main>
       {compact && (!selected || settingsOpen) && (
         <MobileWorkspaceNav
-          settings={settingsOpen}
+          activeTab={mobileActiveTab}
           locked={settingsLocked}
-          onChange={(value) => {
+          onSelectTab={(tab) => {
             if (settingsLocked) return;
             (document.activeElement as HTMLElement | null)?.blur();
-            setSettingsOpen(value);
+            if (tab === 'messages') {
+              setSettingsOpen(false);
+              setFavoritesOpen(false);
+              setFilesOpen(false);
+            } else if (tab === 'favorites') {
+              setSettingsOpen(false);
+              setFilesOpen(false);
+              setFavoritesOpen(true);
+            } else {
+              setFavoritesOpen(false);
+              setFilesOpen(false);
+              setSettingsOpen(true);
+            }
           }}
         />
       )}
-      {error && (
+      {error && !dialog && (
         <div role="alert" className="connection-error">
           {error}
-          <button aria-label="关闭提示" onClick={() => setError('')}>
+          <button type="button" aria-label="关闭提示" onClick={() => setError('')}>
             <X size={16} />
           </button>
         </div>
@@ -1166,87 +1323,43 @@ export function WorkspacePage({
           currentDeviceId={session.user.deviceId}
           deviceEdit={deviceEdit}
           deviceName={deviceName}
-          busy={busy}
+          busy={busy || Boolean(deviceToRemove)}
+          loading={devicesLoading}
+          error={error}
           onRefresh={() => void showDevices()}
-          onClose={() => setDialog(null)}
+          onClose={() => {
+            setDialog(null);
+            setError('');
+          }}
           onStartEdit={(d) => {
             setDeviceEdit(d.id);
             setDeviceName(d.name);
+            setError('');
           }}
           onDeviceNameChange={setDeviceName}
           onSaveEdit={() => void saveDevice()}
-          onCancelEdit={() => setDeviceEdit(null)}
+          onCancelEdit={() => {
+            setDeviceEdit(null);
+            setError('');
+          }}
           onRequestRemove={setDeviceToRemove}
         />
       )}
       {dialog && dialog !== 'devices' && (
-        <div className="modal-backdrop" onClick={() => !busy && setDialog(null)}>
-          <section
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="modal-title"
-            className="modal-card"
-            onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && !busy) setDialog(null);
-            }}
-          >
-            <div className="flex items-center justify-between">
-              <h2 id="modal-title">
-                {dialog === 'create'
-                  ? '新建会话'
-                  : dialog === 'rename'
-                    ? '重命名会话'
-                    : '删除会话？'}
-              </h2>
-              <button aria-label="关闭弹窗" onClick={() => setDialog(null)} disabled={busy}>
-                <X size={20} />
-              </button>
-            </div>
-            <form onSubmit={saveDialog}>
-              {dialog === 'delete' ? (
-                <p className="my-5 text-sm leading-6 text-muted-foreground">
-                  “{dialogTarget?.title}
-                  ”中的消息和附件也会一并删除，所有设备同步移除，且无法恢复。
-                </p>
-              ) : (
-                <label className="field-label my-6">
-                  会话名称
-                  <input
-                    autoFocus
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder="例如：临时传输、文案收藏"
-                    maxLength={80}
-                    required
-                  />
-                </label>
-              )}
-              <div className="flex justify-end gap-3">
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={() => setDialog(null)}
-                  disabled={busy}
-                >
-                  取消
-                </Button>
-                <Button
-                  variant={dialog === 'delete' ? 'destructive' : 'default'}
-                  disabled={busy || (dialog !== 'delete' && !name.trim())}
-                >
-                  {busy
-                    ? '处理中…'
-                    : dialog === 'delete'
-                      ? '删除会话'
-                      : dialog === 'create'
-                        ? '创建会话'
-                        : '保存名称'}
-                </Button>
-              </div>
-            </form>
-          </section>
-        </div>
+        <ConversationActionDialog
+          key={`${dialog}-${dialogTarget?.id ?? ''}`}
+          kind={dialog}
+          targetTitle={dialogTarget?.title}
+          name={name}
+          busy={busy}
+          error={error}
+          onNameChange={setName}
+          onSubmit={saveDialog}
+          onClose={() => {
+            setDialog(null);
+            setError('');
+          }}
+        />
       )}
       {deviceToRemove && (
         <ConfirmDialog
@@ -1259,5 +1372,176 @@ export function WorkspacePage({
         </ConfirmDialog>
       )}
     </div>
+  );
+}
+
+function isPointerOutsideDialog(
+  dialog: HTMLDialogElement | null,
+  event: { clientX: number; clientY: number },
+): boolean {
+  if (!dialog) return false;
+  const rect = dialog.getBoundingClientRect();
+  return (
+    event.clientX < rect.left ||
+    event.clientX > rect.right ||
+    event.clientY < rect.top ||
+    event.clientY > rect.bottom
+  );
+}
+
+function ConversationActionDialog({
+  kind,
+  targetTitle,
+  name,
+  busy,
+  error,
+  onNameChange,
+  onSubmit,
+  onClose,
+}: {
+  kind: 'create' | 'rename' | 'delete';
+  targetTitle?: string;
+  name: string;
+  busy: boolean;
+  error?: string;
+  onNameChange: (value: string) => void;
+  onSubmit: (e: FormEvent) => void;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const pointerStartedOutsideRef = useRef(false);
+  const lastCompositionEndAtRef = useRef(-Infinity);
+  const supportsClosedBy =
+    typeof HTMLDialogElement !== 'undefined' && 'closedBy' in HTMLDialogElement.prototype;
+
+  useEffect(() => {
+    const el = dialogRef.current;
+    if (!el) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const handleClose = () => {
+      if (!el.open) onCloseRef.current();
+    };
+    el.addEventListener('close', handleClose);
+    if (!el.open) {
+      el.showModal();
+    }
+    el.querySelector<HTMLElement>('[data-dialog-initial-focus]')?.focus();
+    return () => {
+      el.removeEventListener('close', handleClose);
+      if (el.open) el.close();
+      queueMicrotask(() => {
+        if (!el.isConnected && previousFocus?.isConnected) {
+          previousFocus.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="modal-dialog"
+      {...({ closedby: busy ? 'none' : 'any' } as Record<string, unknown>)}
+      aria-labelledby="modal-title"
+      onCancel={(e) => {
+        if (busy) e.preventDefault();
+      }}
+      onPointerDown={(e) => {
+        if (supportsClosedBy || busy || e.target !== dialogRef.current) {
+          pointerStartedOutsideRef.current = false;
+          return;
+        }
+        pointerStartedOutsideRef.current = isPointerOutsideDialog(dialogRef.current, e);
+      }}
+      onPointerUp={(e) => {
+        const startedOutside = pointerStartedOutsideRef.current;
+        pointerStartedOutsideRef.current = false;
+        if (!startedOutside || supportsClosedBy || busy) return;
+        if (isPointerOutsideDialog(dialogRef.current, e)) {
+          dialogRef.current?.close();
+        }
+      }}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <h2 id="modal-title">
+          {kind === 'create' ? '新建会话' : kind === 'rename' ? '重命名会话' : '删除会话？'}
+        </h2>
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label="关闭弹窗"
+          onClick={onClose}
+          disabled={busy}
+        >
+          <X size={18} />
+        </button>
+      </div>
+      <form onSubmit={onSubmit}>
+        {error && (
+          <p className="error-note mt-3" role="alert">
+            {error}
+          </p>
+        )}
+        {kind === 'delete' ? (
+          <p className="my-5 text-sm leading-6 text-muted-foreground">
+            “{targetTitle}”中的消息和附件也会一并删除，所有设备同步移除，且无法恢复。
+          </p>
+        ) : (
+          <label className="field-label my-6" htmlFor="conversation-name-input">
+            会话名称
+            <input
+              id="conversation-name-input"
+              autoFocus
+              data-dialog-initial-focus="true"
+              value={name}
+              onChange={(e) => onNameChange(e.target.value)}
+              onCompositionEnd={(e) => {
+                lastCompositionEndAtRef.current = e.timeStamp;
+              }}
+              onKeyDown={(e) => {
+                if (
+                  e.key === 'Enter' &&
+                  (e.nativeEvent.isComposing ||
+                    e.nativeEvent.keyCode === 229 ||
+                    Math.abs(e.timeStamp - lastCompositionEndAtRef.current) < 50)
+                ) {
+                  e.preventDefault();
+                }
+              }}
+              placeholder="例如：同步收件箱、常用密钥、文案草稿"
+              maxLength={80}
+              enterKeyHint="done"
+              required
+            />
+          </label>
+        )}
+        <div className="flex justify-end gap-3">
+          <Button
+            type="button"
+            variant="outline"
+            autoFocus={kind === 'delete'}
+            data-dialog-initial-focus={kind === 'delete' ? 'true' : undefined}
+            onClick={onClose}
+            disabled={busy}
+          >
+            取消
+          </Button>
+          <Button
+            variant={kind === 'delete' ? 'destructive' : 'default'}
+            disabled={busy || (kind !== 'delete' && !name.trim())}
+          >
+            {busy
+              ? '处理中…'
+              : kind === 'delete'
+                ? '删除会话'
+                : kind === 'create'
+                  ? '创建会话'
+                  : '保存名称'}
+          </Button>
+        </div>
+      </form>
+    </dialog>
   );
 }

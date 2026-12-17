@@ -245,35 +245,10 @@ class _ConversationDetailState extends State<ConversationDetail> {
   }
 
   Future<void> editMessage(BuildContext context, Message message) async {
-    final input = TextEditingController(text: message.content);
     final value = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('编辑消息'),
-        content: TextField(
-          controller: input,
-          autofocus: true,
-          maxLines: 6,
-          maxLength: 50000,
-          decoration: const InputDecoration(hintText: '消息内容'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (input.text.trim().isNotEmpty) {
-                Navigator.pop(dialogContext, input.text.trim());
-              }
-            },
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+      builder: (_) => _EditMessageDialog(initialText: message.content),
     );
-    input.dispose();
     if (value != null && mounted) {
       await widget.controller.editMessage(message, value);
     }
@@ -785,4 +760,54 @@ class _ComposerPasteAction extends Action<PasteTextIntent> {
     final fallback = callingAction;
     unawaited(paste(() => fallback?.invoke(intent)));
   }
+}
+
+class _EditMessageDialog extends StatefulWidget {
+  const _EditMessageDialog({required this.initialText});
+  final String initialText;
+
+  @override
+  State<_EditMessageDialog> createState() => _EditMessageDialogState();
+}
+
+class _EditMessageDialogState extends State<_EditMessageDialog> {
+  late final TextEditingController _input;
+
+  @override
+  void initState() {
+    super.initState();
+    _input = TextEditingController(text: widget.initialText);
+  }
+
+  @override
+  void dispose() {
+    _input.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('编辑消息'),
+    content: TextField(
+      controller: _input,
+      autofocus: true,
+      maxLines: 6,
+      maxLength: 50000,
+      decoration: const InputDecoration(hintText: '消息内容'),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('取消'),
+      ),
+      FilledButton(
+        onPressed: () {
+          if (_input.text.trim().isNotEmpty) {
+            Navigator.pop(context, _input.text.trim());
+          }
+        },
+        child: const Text('保存'),
+      ),
+    ],
+  );
 }

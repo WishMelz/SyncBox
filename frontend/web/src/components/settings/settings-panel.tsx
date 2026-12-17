@@ -1,14 +1,39 @@
 import { CurrentDeviceSettings } from './current-device-settings';
 import type { Device } from '@/services/devices';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { Clock3, ShieldCheck, Trash2, X, ArrowLeft, Download } from 'lucide-react';
+import {
+  ArrowLeft,
+  Clock3,
+  Download,
+  Monitor,
+  Moon,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sun,
+  Trash2,
+  X,
+} from 'lucide-react';
 import QRCode from 'qrcode';
 import { Button } from '@/components/ui/button';
 import { formatBytes } from '@/lib/attachments';
+import { useSendShortcut, type SendShortcut } from '@/lib/preferences';
+import { getSystemTheme, useThemeMode, type ThemeMode } from '@/lib/theme';
 import { settingsApi, type Settings } from '@/services/settings';
 import { ApiError } from '@/services/api';
 
 type SecurityAction = 'enable' | 'disable' | 'reset' | null;
+
+const THEME_OPTIONS: { value: ThemeMode; label: string; icon: typeof Monitor }[] = [
+  { value: 'system', label: '跟随系统', icon: Monitor },
+  { value: 'light', label: '亮色', icon: Sun },
+  { value: 'dark', label: '暗色', icon: Moon },
+];
+
+const SHORTCUT_OPTIONS: { value: SendShortcut; label: string }[] = [
+  { value: 'enter', label: 'Enter' },
+  { value: 'mod-enter', label: 'Ctrl+Enter' },
+];
+
 export function SettingsPanel({
   token,
   deviceId,
@@ -36,6 +61,10 @@ export function SettingsPanel({
   accountName?: string;
   onLogout?: () => Promise<void>;
 }) {
+  const [themeMode, setThemeMode] = useThemeMode();
+  const systemTheme = getSystemTheme();
+  const [sendShortcut, setSendShortcut] = useSendShortcut();
+
   const [settings, setSettings] = useState<Settings | null>(null);
   const [enabled, setEnabled] = useState(false),
     [days, setDays] = useState('30');
@@ -50,33 +79,78 @@ export function SettingsPanel({
   const [recovery, setRecovery] = useState<string[]>([]),
     [saved, setSaved] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
+  const backdropPointerDownRef = useRef(false);
+  const cleanupDirtyRef = useRef(false);
+  const loadControllerRef = useRef<AbortController | null>(null);
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
   const canClose = !busy && (!recovery.length || saved);
+
   useEffect(() => {
     onNavigationLockChanged?.(!canClose);
     return () => onNavigationLockChanged?.(false);
   }, [canClose, onNavigationLockChanged]);
+
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
-    panel.current?.focus();
-    return () => before?.focus();
+    panel.current?.focus({ preventScroll: true });
+    return () => {
+      if (before?.isConnected) {
+        before.focus({ preventScroll: true });
+      }
+    };
   }, []);
-  function accept(value: Settings) {
+
+  function accept(value: Settings, options: { preserveDirty?: boolean } = {}) {
     setSettings(value);
-    setEnabled(value.cleanup.enabled);
-    setDays(String(value.cleanup.idleDays));
-  }
-  async function load() {
-    setError('');
-    try {
-      accept(await settingsApi.get(token));
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 401) onExpired();
-      else setError('无法加载设置，请重试。');
+    if (!options.preserveDirty || !cleanupDirtyRef.current) {
+      setEnabled(value.cleanup.enabled);
+      setDays(String(value.cleanup.idleDays));
+      cleanupDirtyRef.current = false;
     }
   }
+
+  async function load(options: { preserveDirty?: boolean; signal?: AbortSignal } = {}) {
+    let controller: AbortController | null = null;
+    if (!options.signal) {
+      loadControllerRef.current?.abort();
+      controller = new AbortController();
+      loadControllerRef.current = controller;
+    }
+    const signal = options.signal ?? controller!.signal;
+    setError('');
+    try {
+      const value = await settingsApi.get(token, signal);
+      if (signal.aborted) return;
+      accept(value, { preserveDirty: options.preserveDirty });
+    } catch (e) {
+      if (signal.aborted) return;
+      if (e instanceof ApiError && e.status === 401) onExpiredRef.current();
+      else setError('无法加载设置，请重试。');
+    } finally {
+      if (controller && loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+      }
+    }
+  }
+
   useEffect(() => {
-    void load();
+    cleanupDirtyRef.current = false;
+  }, [token]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    loadControllerRef.current?.abort();
+    loadControllerRef.current = controller;
+    void load({ preserveDirty: true, signal: controller.signal });
+    return () => {
+      controller.abort();
+      if (loadControllerRef.current === controller) {
+        loadControllerRef.current = null;
+      }
+    };
   }, [token, syncRevision]);
+
   function start(next: SecurityAction) {
     setAction(next);
     setPassword('');
@@ -86,6 +160,7 @@ export function SettingsPanel({
     setError('');
     setNotice('');
   }
+
   async function saveCleanup(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
@@ -101,6 +176,7 @@ export function SettingsPanel({
       setBusy(false);
     }
   }
+
   async function downloadBackup() {
     setBusy(true);
     setError('');
@@ -112,8 +188,12 @@ export function SettingsPanel({
       link.href = url;
       link.download =
         backup.filename ?? `syncbox-backup-${new Date().toISOString().slice(0, 10)}.sqlite`;
+      document.body.appendChild(link);
       link.click();
-      URL.revokeObjectURL(url);
+      link.remove();
+      window.setTimeout(() => {
+        URL.revokeObjectURL(url);
+      }, 30_000);
       setNotice(
         `${backup.verified ? '备份已校验并下载' : '备份已下载（当前浏览器未提供本地校验能力）'}（${formatBytes(backup.size)}，SHA-256 ${backup.sha256.slice(0, 12)}…）。`,
       );
@@ -124,6 +204,7 @@ export function SettingsPanel({
       setBusy(false);
     }
   }
+
   async function secure(e: FormEvent) {
     e.preventDefault();
     if (busy) return;
@@ -138,7 +219,7 @@ export function SettingsPanel({
         return;
       }
       if (action === 'disable') {
-        accept(await settingsApi.disable(token, body));
+        accept(await settingsApi.disable(token, body), { preserveDirty: true });
         start(null);
         setNotice('两步认证已关闭，其他设备需要重新登录。');
       } else if (!setup) {
@@ -159,15 +240,26 @@ export function SettingsPanel({
         );
       }
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : '操作失败，请重试。');
+      if (e instanceof ApiError && e.status === 401) onExpired();
+      else setError(e instanceof ApiError ? e.message : '操作失败，请重试。');
     } finally {
       setBusy(false);
     }
   }
+
   return (
     <div
       className={`settings-backdrop${embedded ? ' settings-embedded' : ''}`}
-      onClick={() => !embedded && canClose && onClose()}
+      onPointerDown={(e) => {
+        backdropPointerDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const startedOnBackdrop = backdropPointerDownRef.current;
+        backdropPointerDownRef.current = false;
+        if (!embedded && canClose && startedOnBackdrop && e.target === e.currentTarget) {
+          onClose();
+        }
+      }}
     >
       <div
         ref={panel}
@@ -178,11 +270,11 @@ export function SettingsPanel({
         aria-labelledby="settings-title"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key === 'Escape' && canClose) onClose();
+          if (e.key === 'Escape' && !embedded && canClose) onClose();
           if (e.key === 'Tab' && !embedded) {
             const nodes = [
               ...(panel.current?.querySelectorAll<HTMLElement>(
-                'button:not(:disabled),input:not(:disabled),a[href]',
+                'button:not(:disabled),input:not(:disabled),a[href],summary',
               ) ?? []),
             ];
             const first = nodes[0],
@@ -201,26 +293,25 @@ export function SettingsPanel({
         }}
       >
         <header className="settings-header">
-          <div>
-            <p className="eyebrow">个人空间</p>
-            <h2 id="settings-title">设置</h2>
-          </div>
+          <h2 id="settings-title">设置</h2>
           {!embedded && (
             <button aria-label="关闭设置" disabled={!canClose} onClick={onClose}>
-              <X size={22} />
+              <X size={20} />
             </button>
           )}
         </header>
         {!action && !recovery.length && (
           <nav className="settings-nav" aria-label="设置分组">
             {[
+              ['preferences-title', '外观与偏好'],
               ['current-device-title', '设备'],
-              ['cleanup-title', '文件'],
               ['security-title', '安全'],
+              ['cleanup-title', '存储与清理'],
               ['danger-title', '清空空间'],
             ].map(([id, label]) => (
               <button
                 key={id}
+                type="button"
                 onClick={() =>
                   panel.current?.querySelector(`#${id}`)?.scrollIntoView({ block: 'start' })
                 }
@@ -242,8 +333,8 @@ export function SettingsPanel({
             </p>
           )}
           {!settings ? (
-            <div>
-              <p>正在加载设置…</p>
+            <div className="settings-section">
+              <p>{error ? '未能获取当前设置，请检查连接后重试。' : '正在加载设置…'}</p>
               <Button variant="outline" onClick={() => void load()}>
                 重新加载
               </Button>
@@ -253,7 +344,7 @@ export function SettingsPanel({
               {recovery.length > 0 ? (
                 <section className="settings-section">
                   <h3>
-                    <ShieldCheck size={20} />
+                    <ShieldCheck size={18} />
                     两步认证已开启
                   </h3>
                   <p>
@@ -281,7 +372,12 @@ export function SettingsPanel({
                 </section>
               ) : action ? (
                 <section className="settings-section">
-                  <button className="settings-back" disabled={busy} onClick={() => start(null)}>
+                  <button
+                    type="button"
+                    className="settings-back"
+                    disabled={busy}
+                    onClick={() => start(null)}
+                  >
                     <ArrowLeft size={16} />
                     返回设置
                   </button>
@@ -386,6 +482,71 @@ export function SettingsPanel({
                       </Button>
                     </section>
                   )}
+
+                  <section className="settings-section">
+                    <h3 id="preferences-title">
+                      <SlidersHorizontal size={18} />
+                      外观与操作偏好
+                    </h3>
+                    <div className="settings-preference-group">
+                      <div className="settings-preference-row">
+                        <div className="settings-preference-meta">
+                          <strong>界面主题</strong>
+                          <span>仅保存在当前浏览器，即时切换亮色或暗色工作台。</span>
+                        </div>
+                        <div className="segmented-control" role="group" aria-label="界面主题">
+                          {THEME_OPTIONS.map((option) => {
+                            const Icon = option.icon;
+                            const active = themeMode === option.value;
+                            const label =
+                              option.value === 'system'
+                                ? `跟随系统（${systemTheme === 'dark' ? '暗' : '亮'}）`
+                                : option.label;
+                            return (
+                              <button
+                                key={option.value}
+                                type="button"
+                                className={active ? 'active' : undefined}
+                                aria-pressed={active}
+                                onClick={() => setThemeMode(option.value)}
+                              >
+                                <Icon size={14} />
+                                {label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="settings-preference-row">
+                        <div className="settings-preference-meta">
+                          <strong>发送快捷键</strong>
+                          <span>
+                            {sendShortcut === 'enter'
+                              ? '按 Enter 发送，Shift+Enter 换行。'
+                              : '按 Ctrl+Enter / Cmd+Enter 发送，Enter 直接换行（适合多行粘贴）。'}
+                          </span>
+                        </div>
+                        <div className="segmented-control" role="group" aria-label="发送快捷键">
+                          {SHORTCUT_OPTIONS.map((option) => {
+                            const active = sendShortcut === option.value;
+                            return (
+                              <button
+                                key={option.value}
+                                type="button"
+                                className={active ? 'active' : undefined}
+                                aria-pressed={active}
+                                onClick={() => setSendShortcut(option.value)}
+                              >
+                                {option.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
                   <CurrentDeviceSettings
                     token={token}
                     deviceId={deviceId}
@@ -394,64 +555,18 @@ export function SettingsPanel({
                     onRenamed={onDeviceRenamed}
                     onExpired={onExpired}
                   />
-                  <button className="settings-devices-link" onClick={onShowDevices} disabled={busy}>
+                  <button
+                    type="button"
+                    className="settings-devices-link"
+                    onClick={onShowDevices}
+                    disabled={busy}
+                  >
                     管理已登记设备 →
                   </button>
-                  <section className="settings-section">
-                    <h3 id="cleanup-title">
-                      <Clock3 size={20} />
-                      闲置文件清理
-                    </h3>
-                    <p>自动删除长期未访问的图片和附件，保留会话及消息文字。</p>
-                    <p className="settings-storage">
-                      当前保存 {settings.storage.fileCount} 个文件 ·{' '}
-                      {formatBytes(settings.storage.bytes)}
-                    </p>
-                    <form onSubmit={saveCleanup} className="settings-form">
-                      <label className="settings-toggle">
-                        <span>自动清理闲置文件</span>
-                        <input
-                          type="checkbox"
-                          role="switch"
-                          checked={enabled}
-                          disabled={busy}
-                          onChange={(e) => setEnabled(e.target.checked)}
-                        />
-                      </label>
-                      <label className="field-label">
-                        文件保留天数
-                        <div className="settings-days">
-                          <input
-                            type="number"
-                            min={1}
-                            max={3650}
-                            step={1}
-                            required
-                            value={days}
-                            disabled={busy || !enabled}
-                            onChange={(e) => setDays(e.target.value)}
-                          />
-                          <span>天</span>
-                        </div>
-                      </label>
-                      <p>
-                        按上传、预览或下载的最近时间计算，每 10
-                        分钟检查一次。仅查看文件列表不算访问。开启后，已超过期限的文件也会被清理，且无法恢复。
-                      </p>
-                      {settings.cleanup.lastRunAt && (
-                        <small>
-                          上次检查：{new Date(settings.cleanup.lastRunAt).toLocaleString('zh-CN')}
-                          ，清理 {settings.cleanup.lastDeletedCount} 个文件
-                        </small>
-                      )}
-                      <Button disabled={busy} type="submit">
-                        {busy ? '保存中…' : '保存清理设置'}
-                      </Button>
-                    </form>
-                  </section>
+
                   <section className="settings-section">
                     <h3 id="security-title">
-                      <ShieldCheck size={20} />
+                      <ShieldCheck size={18} />
                       两步认证
                     </h3>
                     <p>登录时，在密码之外再验证一组动态码，保护你的私人空间。</p>
@@ -473,9 +588,10 @@ export function SettingsPanel({
                       </small>
                     )}
                   </section>
+
                   <section className="settings-section">
                     <h3>
-                      <Download size={20} />
+                      <Download size={18} />
                       数据备份
                     </h3>
                     <p>
@@ -490,9 +606,77 @@ export function SettingsPanel({
                       文件。
                     </small>
                   </section>
+
+                  <section className="settings-section">
+                    <h3 id="cleanup-title">
+                      <Clock3 size={18} />
+                      存储与闲置文件清理
+                    </h3>
+                    <p>自动删除长期未访问的图片和附件，保留会话及全部文案与密钥记录。</p>
+                    <p className="settings-storage">
+                      当前保存 {settings.storage.fileCount} 个文件 ·{' '}
+                      {formatBytes(settings.storage.bytes)}
+                    </p>
+                    <form onSubmit={saveCleanup} className="settings-form">
+                      <label className="settings-toggle">
+                        <span>自动清理闲置文件</span>
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          checked={enabled}
+                          disabled={busy}
+                          onChange={(e) => {
+                            const nextEnabled = e.target.checked;
+                            setEnabled(nextEnabled);
+                            cleanupDirtyRef.current =
+                              !settings ||
+                              nextEnabled !== settings.cleanup.enabled ||
+                              days !== String(settings.cleanup.idleDays);
+                          }}
+                        />
+                      </label>
+                      <label className="field-label">
+                        文件保留天数
+                        <div className="settings-days">
+                          <input
+                            type="number"
+                            min={1}
+                            max={3650}
+                            step={1}
+                            required
+                            value={days}
+                            disabled={busy || !enabled}
+                            onChange={(e) => {
+                              const nextDays = e.target.value;
+                              setDays(nextDays);
+                              cleanupDirtyRef.current =
+                                !settings ||
+                                enabled !== settings.cleanup.enabled ||
+                                nextDays !== String(settings.cleanup.idleDays);
+                            }}
+                          />
+                          <span>天</span>
+                        </div>
+                      </label>
+                      <p>
+                        按上传、预览或下载的最近时间计算，每 10
+                        分钟检查一次。仅查看文件列表不算访问。开启后，已超过期限的文件也会被清理，且无法恢复。
+                      </p>
+                      {settings.cleanup.lastRunAt && (
+                        <small>
+                          上次检查：{new Date(settings.cleanup.lastRunAt).toLocaleString('zh-CN')}
+                          ，清理 {settings.cleanup.lastDeletedCount} 个文件
+                        </small>
+                      )}
+                      <Button disabled={busy} type="submit">
+                        {busy ? '保存中…' : '保存清理设置'}
+                      </Button>
+                    </form>
+                  </section>
+
                   <section className="settings-section settings-danger">
                     <h3 id="danger-title">
-                      <Trash2 size={20} />
+                      <Trash2 size={18} />
                       清空个人空间
                     </h3>
                     <p>

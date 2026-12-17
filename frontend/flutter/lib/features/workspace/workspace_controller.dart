@@ -12,9 +12,14 @@ import 'workspace_repository.dart';
 import 'message_history.dart';
 
 class WorkspaceController extends ChangeNotifier {
-  WorkspaceController(this.repository, {required this.onExpired});
+  WorkspaceController(
+    this.repository, {
+    required this.onExpired,
+    this.onSynced,
+  });
   final WorkspaceRepository repository;
   final Future<void> Function() onExpired;
+  final Future<void> Function()? onSynced;
   List<Conversation> conversations = [];
   List<Message> messages = [];
   bool favoritesMode = false;
@@ -218,6 +223,7 @@ class WorkspaceController extends ChangeNotifier {
           _retrySeconds = 3;
           _setPolling();
           _notify();
+          if (onSynced != null) unawaited(onSynced!());
           _queueFullReconcile(); // Catch up changes made while disconnected.
         } else if (event['type'] == 'invalidate') {
           _recordInvalidation(event);
@@ -459,6 +465,7 @@ class WorkspaceController extends ChangeNotifier {
       if (!_disposed) {
         error = null;
         lastSynced = DateTime.now();
+        if (onSynced != null) unawaited(onSynced!());
       }
     } catch (e) {
       if (e is ApiException &&
@@ -565,6 +572,7 @@ class WorkspaceController extends ChangeNotifier {
       if (!_disposed) {
         error = null;
         lastSynced = DateTime.now();
+        if (onSynced != null) unawaited(onSynced!());
       }
     } catch (e) {
       if (e is ApiException &&

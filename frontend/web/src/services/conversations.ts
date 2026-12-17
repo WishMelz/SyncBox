@@ -29,13 +29,21 @@ export const conversationsApi = {
   create: (token: string, title: string) =>
     apiRequest<Conversation>('/conversations', { token, method: 'POST', body: { title } }),
   rename: (token: string, id: string, title: string) =>
-    apiRequest<Conversation>(`/conversations/${id}`, { token, method: 'PATCH', body: { title } }),
+    apiRequest<Conversation>(`/conversations/${encodeURIComponent(id)}`, {
+      token,
+      method: 'PATCH',
+      body: { title },
+    }),
   pin: (token: string, id: string, pinned: boolean) =>
-    apiRequest<Conversation>(`/conversations/${id}`, { token, method: 'PATCH', body: { pinned } }),
+    apiRequest<Conversation>(`/conversations/${encodeURIComponent(id)}`, {
+      token,
+      method: 'PATCH',
+      body: { pinned },
+    }),
   remove: (token: string, id: string) =>
-    apiRequest<void>(`/conversations/${id}`, { token, method: 'DELETE' }),
+    apiRequest<void>(`/conversations/${encodeURIComponent(id)}`, { token, method: 'DELETE' }),
   markRead: (token: string, id: string) =>
-    apiRequest<void>(`/conversations/${id}/read`, { token, method: 'PATCH' }),
+    apiRequest<void>(`/conversations/${encodeURIComponent(id)}/read`, { token, method: 'PATCH' }),
   history: (
     token: string,
     id: string,
@@ -44,7 +52,7 @@ export const conversationsApi = {
     cursors: { before?: string; since?: string; includeTotal?: boolean } = {},
   ) =>
     apiRequest<Page<Message>>(
-      `/conversations/${id}/messages?${new URLSearchParams({
+      `/conversations/${encodeURIComponent(id)}/messages?${new URLSearchParams({
         q,
         page: String(page),
         pageSize: '30',
@@ -59,10 +67,14 @@ export const conversationsApi = {
     body.append('image', image);
     body.append('content', content);
     if (clientId) body.append('clientId', clientId);
-    return apiRequest<Message>(`/conversations/${id}/images`, { token, method: 'POST', body });
+    return apiRequest<Message>(`/conversations/${encodeURIComponent(id)}/images`, {
+      token,
+      method: 'POST',
+      body,
+    });
   },
   send: (token: string, id: string, content: string, clientId?: string) =>
-    apiRequest<Message>(`/conversations/${id}/messages`, {
+    apiRequest<Message>(`/conversations/${encodeURIComponent(id)}/messages`, {
       token,
       method: 'POST',
       body: { content, ...(clientId ? { clientId } : {}) },
