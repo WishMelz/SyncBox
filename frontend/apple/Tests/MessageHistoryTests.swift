@@ -99,8 +99,16 @@ final class MessageHistoryTests: XCTestCase {
     func testHistorySurvivesCursorDeletionInsertionAndRefresh() async throws {
         var records = (0..<9).map(message)
         var failed = false
+        var pauseNextOlder = false
+        var olderGate: CheckedContinuation<Void, Never>?
         var calls = [[String: String]]()
         let history = MessageHistory { params in
+            if pauseNextOlder, params["before"] != nil, params["since"] == nil {
+                pauseNextOlder = false
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    olderGate = continuation
+                }
+            }
             calls.append(params)
             if failed { throw APIError(message: "offline") }
             let result = records.reversed().filter {
@@ -120,9 +128,17 @@ final class MessageHistoryTests: XCTestCase {
         failed = false
         records.removeAll { $0.id == "006" }
         records.append(message(9))
-        async let older: Void = history.loadOlder()
-        async let refresh: Void = history.refresh()
-        _ = try await (older, refresh)
+        // Start loadOlder first and pause it mid-flight so refresh deterministically queues behind it.
+        pauseNextOlder = true
+        let older = Task { try await history.loadOlder() }
+        while olderGate == nil { await Task.yield() }
+        let refresh = Task { try await history.refresh() }
+        await Task.yield()
+        let gate = olderGate
+        olderGate = nil
+        gate?.resume()
+        try await older.value
+        try await refresh.value
         XCTAssertEqual(history.page.items.map(\.id), ["009", "008", "007", "005", "004", "003"])
         XCTAssertNil(history.olderError)
         try await history.loadOlder()
