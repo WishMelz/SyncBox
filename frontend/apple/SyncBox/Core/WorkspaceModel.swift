@@ -126,10 +126,49 @@ final class WorkspaceModel {
         }
     }
 
+    private final class EventTaskBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var eventsTask: Task<Void, Never>?
+        private var eventRefreshTask: Task<Void, Never>?
+        private var reconcileTask: Task<Void, Never>?
+
+        var hasEventsTask: Bool {
+            lock.withLock { eventsTask != nil }
+        }
+
+        var hasEventRefreshTask: Bool {
+            lock.withLock { eventRefreshTask != nil }
+        }
+
+        func setEventsTasks(events: Task<Void, Never>, reconcile: Task<Void, Never>) {
+            lock.withLock {
+                eventsTask = events
+                reconcileTask = reconcile
+            }
+        }
+
+        func setEventRefreshTask(_ task: Task<Void, Never>?) {
+            lock.withLock {
+                eventRefreshTask = task
+            }
+        }
+
+        func cancelAll() {
+            let tasks: [Task<Void, Never>] = lock.withLock {
+                let active = [eventsTask, reconcileTask, eventRefreshTask].compactMap { $0 }
+                eventsTask = nil
+                reconcileTask = nil
+                eventRefreshTask = nil
+                return active
+            }
+            for task in tasks {
+                task.cancel()
+            }
+        }
+    }
+
     private var sendAttempts: [String: SendAttempt] = [:]
-    private var eventsTask: Task<Void, Never>?
-    private var eventRefreshTask: Task<Void, Never>?
-    private var reconcileTask: Task<Void, Never>?
+    private let eventTasks = EventTaskBag()
     private var eventsGeneration = 0
     private var pendingBatch = SyncBatch()
     private(set) var realtimeConnected = false
@@ -141,18 +180,22 @@ final class WorkspaceModel {
         self.onUnauthorized = onUnauthorized
     }
 
+    deinit {
+        eventTasks.cancelAll()
+    }
+
     func startEvents() {
-        guard eventsTask == nil else { return }
+        guard !eventTasks.hasEventsTask else { return }
         eventsGeneration += 1
         let api = self.api
-        reconcileTask = Task { [weak self] in
+        let reconcile = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(300)) } catch { return }
                 guard !Task.isCancelled else { return }
                 await self?.refresh(reconcile: true)
             }
         }
-        eventsTask = Task { [weak self] in
+        let events = Task { [weak self] in
             var delay = 3
             while !Task.isCancelled {
                 do {
@@ -182,22 +225,24 @@ final class WorkspaceModel {
                 delay = min(delay * 2, 30)
             }
         }
+        eventTasks.setEventsTasks(events: events, reconcile: reconcile)
     }
 
     private func queueEventRefresh(_ event: SyncEvent) {
         pendingBatch.add(event)
-        guard eventRefreshTask == nil else { return }
+        guard !eventTasks.hasEventRefreshTask else { return }
         let generation = eventsGeneration
-        eventRefreshTask = Task { [weak self] in
+        let refreshTask = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
             guard let self else { return }
-            defer { if self.eventsGeneration == generation { self.eventRefreshTask = nil } }
+            defer { if self.eventsGeneration == generation { self.eventTasks.setEventRefreshTask(nil) } }
             while !Task.isCancelled && !self.pendingBatch.isEmpty {
                 let batch = self.pendingBatch
                 self.pendingBatch = SyncBatch()
                 await self.applyEventBatch(batch)
             }
         }
+        eventTasks.setEventRefreshTask(refreshTask)
     }
 
     private func applyEventBatch(_ batch: SyncBatch) async {
@@ -309,12 +354,7 @@ final class WorkspaceModel {
 
     func stopEvents() {
         eventsGeneration += 1
-        eventsTask?.cancel()
-        eventsTask = nil
-        reconcileTask?.cancel()
-        reconcileTask = nil
-        eventRefreshTask?.cancel()
-        eventRefreshTask = nil
+        eventTasks.cancelAll()
         pendingBatch = SyncBatch()
         realtimeConnected = false
     }
@@ -557,13 +597,12 @@ final class WorkspaceModel {
         guard text.unicodeScalars.count <= 2000 else { throw APIError(message: "批注最多 2000 字") }
         guard !isMutatingMessage(message.id) else { throw APIError(message: "请等待当前操作完成") }
         mutatingMessageIDs.insert(message.id)
+        defer { mutatingMessageIDs.remove(message.id) }
         do {
             let _: Message = try await api.send("/messages/\(message.id)", method: "PATCH", body: ["annotation": text])
-            mutatingMessageIDs.remove(message.id)
             await refresh(reconcile: false)
             if favoritesOpen { await loadFavorites() }
         } catch {
-            mutatingMessageIDs.remove(message.id)
             if (error as? APIError)?.status == 401 { onUnauthorized() }
             throw error
         }

@@ -189,6 +189,7 @@ final class SyncBoxCoreTests: XCTestCase {
         let model = connection(store)
         await model.restore()
         XCTAssertEqual(store.value?.token, "retained")
+        XCTAssertTrue(model.hasSavedSession)
         XCTAssertNotNil(model.error)
         StubURLProtocol.handler = { request in
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer retained")
@@ -208,6 +209,88 @@ final class SyncBoxCoreTests: XCTestCase {
         await model.connect()
         XCTAssertNil(store.value?.token)
         XCTAssertNil(store.value?.deviceId)
+    }
+    func testRestoreNetworkFailureAllowsSubsequentRestoreWithoutRelogin() async {
+        let store = MemoryStore()
+        store.value = .init(server: "https://sync.example.com", allowHTTP: false, deviceId: "device", deviceName: "Mac", token: "retained")
+        StubURLProtocol.handler = { _ in throw URLError(.timedOut) }
+        let model = connection(store)
+        await model.restore()
+        XCTAssertEqual(store.value?.token, "retained")
+        XCTAssertEqual(model.api?.token, "retained")
+        XCTAssertTrue(model.hasSavedSession)
+        XCTAssertEqual(model.stage, .server)
+        XCTAssertNotNil(model.error)
+
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer retained")
+            if request.url!.path.hasSuffix("/devices") {
+                return (201, "{\"id\":\"device\",\"name\":\"Mac\",\"platform\":\"macos\",\"lastSeenAt\":\"now\"}")
+            }
+            return (200, "{\"username\":\"theo\",\"deviceId\":\"device\"}")
+        }
+        await model.restore()
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.stage, .workspace)
+        XCTAssertEqual(model.username, "theo")
+        XCTAssertEqual(store.value?.token, "retained")
+    }
+    func testLocalStoreAtomicOverwritePreservesTokenAndPermissions() throws {
+        let suite = "SyncBoxAtomicTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let store = LocalSessionStore(defaults: defaults, directory: directory)
+        try store.save(.init(server: "https://sync.example.com", allowHTTP: false, deviceId: "d1", deviceName: "Mac 1", token: "tok-1"))
+        try store.save(.init(server: "https://sync.example.com", allowHTTP: false, deviceId: "d1", deviceName: "Mac 2", token: "tok-1"))
+        let restored = try store.read()
+        XCTAssertEqual(restored?.deviceName, "Mac 2")
+        XCTAssertEqual(restored?.token, "tok-1")
+        let attributes = try FileManager.default.attributesOfItem(atPath: directory.appendingPathComponent("session.json").path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+    }
+    func testAPIClientTokenConcurrentAccessIsThreadSafe() async {
+        let api = client()
+        await withTaskGroup(of: Void.self) { group in
+            for i in 0..<8 {
+                group.addTask {
+                    for j in 0..<100 {
+                        if j.isMultiple(of: 2) {
+                            api.token = "tok-\(i)-\(j)"
+                        } else {
+                            _ = api.token
+                        }
+                    }
+                }
+            }
+        }
+        api.token = "final-token"
+        XCTAssertEqual(api.token, "final-token")
+    }
+    func testCleanupStaleDraftFilesRemovesOnlyExpiredDrafts() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("SyncBoxDraftCleanup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let now = Date()
+        let oldDraft = dir.appendingPathComponent("\(PendingFile.draftPrefix)old.bin")
+        let freshDraft = dir.appendingPathComponent("\(PendingFile.draftPrefix)fresh.bin")
+        let unrelatedOld = dir.appendingPathComponent("other-old.bin")
+        for url in [oldDraft, freshDraft, unrelatedOld] {
+            try Data("payload".utf8).write(to: url)
+        }
+        let twoHoursAgo = now.addingTimeInterval(-7200)
+        try FileManager.default.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: oldDraft.path)
+        try FileManager.default.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: unrelatedOld.path)
+
+        PendingFile.cleanupStaleDraftFiles(olderThan: 3600, in: dir, now: now)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldDraft.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshDraft.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelatedOld.path))
     }
     func testInstallationIdentityPersistsIndependentlyOfSessionAndServer() throws {
         let suite = "SyncBoxIdentityTests.\(UUID().uuidString)"

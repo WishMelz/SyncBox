@@ -7,6 +7,7 @@ import SwiftUI
 @MainActor
 final class MacDesktopController: NSObject, NSApplicationDelegate {
     private var connection: ConnectionModel?
+    private var openMainWindowAction: (() -> Void)?
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private weak var syncingWorkspace: WorkspaceModel?
@@ -20,7 +21,10 @@ final class MacDesktopController: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose), name: NSWindow.willCloseNotification, object: nil)
     }
 
-    func configure(_ connection: ConnectionModel) {
+    func configure(_ connection: ConnectionModel, openMainWindow: (() -> Void)? = nil) {
+        if let openMainWindow {
+            self.openMainWindowAction = openMainWindow
+        }
         guard self.connection == nil else { return }
         self.connection = connection
         installPopover(for: connection)
@@ -65,13 +69,21 @@ final class MacDesktopController: NSObject, NSApplicationDelegate {
         popover.contentViewController?.view.appearance = appearance
     }
 
+    private var hasVisibleMainWindow: Bool {
+        NSApp.windows.contains { window in
+            window.identifier?.rawValue == "syncbox-main" && window.isVisible
+        }
+    }
+
     @objc private func togglePopover(_ sender: Any?) {
         guard let button = statusItem?.button, let popover else { return }
         if popover.isShown {
             popover.performClose(sender)
         } else {
             applyPopoverAppearance()
-            NSApp.setActivationPolicy(.accessory)
+            if !hasVisibleMainWindow {
+                NSApp.setActivationPolicy(.accessory)
+            }
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }
@@ -80,7 +92,14 @@ final class MacDesktopController: NSObject, NSApplicationDelegate {
     private func showMainWindow() {
         popover?.performClose(nil)
         NSApp.setActivationPolicy(.regular)
-        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "syncbox-main" }) {
+        if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "syncbox-main" && ($0.isVisible || $0.isMiniaturized) }) {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        } else if let openMainWindowAction {
+            openMainWindowAction()
+        } else if let window = NSApp.windows.first(where: { $0.identifier?.rawValue == "syncbox-main" }) {
             window.makeKeyAndOrderFront(nil)
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -131,7 +150,17 @@ final class MacDesktopController: NSObject, NSApplicationDelegate {
         guard let window = notification.object as? NSWindow,
               window.identifier?.rawValue == "syncbox-main" else { return }
         // Closing the workspace leaves a menu bar utility without a Dock tile.
-        DispatchQueue.main.async { NSApp.setActivationPolicy(.accessory) }
+        Task { @MainActor [weak self] in
+            guard let self, !self.hasVisibleMainWindow else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow()
+        }
+        return true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

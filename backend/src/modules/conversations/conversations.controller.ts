@@ -22,6 +22,7 @@ import { ConversationsService } from './conversations.service';
 import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import { EventBus } from '../../events/events.service';
 import { ContentLengthGuard, MaxContentLength } from './content-length.guard';
+import { createBoundedMulterOptions } from './upload-storage';
 import { ATTACHMENT_LIMIT } from '../messages/attachments';
 import {
   ConversationDto,
@@ -92,9 +93,22 @@ export class ConversationsController {
   @UseGuards(ContentLengthGuard)
   @MaxContentLength(ATTACHMENT_LIMIT + 512 * 1024)
   @UseInterceptors(
-    FilesInterceptor('files', 5, {
-      limits: { fileSize: 20 * 1024 * 1024, files: 5, fields: 3, fieldSize: 200000, parts: 8 },
-    }),
+    FilesInterceptor(
+      'files',
+      5,
+      createBoundedMulterOptions({
+        maxTotalFileBytes: ATTACHMENT_LIMIT,
+        maxRawBodyBytes: ATTACHMENT_LIMIT + 512 * 1024,
+        tooLargeMessage: '附件合计不能超过 20 MB',
+        limits: {
+          fileSize: ATTACHMENT_LIMIT,
+          files: 5,
+          fields: 3,
+          fieldSize: 200000,
+          parts: 8,
+        },
+      }),
+    ),
   )
   async sendAttachments(
     @User() u: CurrentUser,
@@ -125,9 +139,15 @@ export class ConversationsController {
   @UseGuards(ContentLengthGuard)
   @MaxContentLength(8 * 1024 * 1024 + 512 * 1024)
   @UseInterceptors(
-    FileInterceptor('image', {
-      limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 2, fieldSize: 200000 },
-    }),
+    FileInterceptor(
+      'image',
+      createBoundedMulterOptions({
+        maxTotalFileBytes: 8 * 1024 * 1024,
+        maxRawBodyBytes: 8 * 1024 * 1024 + 512 * 1024,
+        tooLargeMessage: '图片不能超过 8 MB',
+        limits: { fileSize: 8 * 1024 * 1024, files: 1, fields: 2, fieldSize: 200000 },
+      }),
+    ),
   )
   async sendImage(
     @User() u: CurrentUser,

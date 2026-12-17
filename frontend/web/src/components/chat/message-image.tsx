@@ -1,8 +1,35 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Download, X } from 'lucide-react';
 import type { Message } from '@/services/messages';
 import { mediaCache, type MediaCacheHandle } from '@/lib/media-cache';
+
+function imageExtension(mimeType?: string): string {
+  const normalized = mimeType?.split(';', 1)[0]?.trim().toLowerCase();
+  switch (normalized) {
+    case 'image/jpeg':
+    case 'image/jpg':
+      return 'jpg';
+    case 'image/png':
+      return 'png';
+    case 'image/gif':
+      return 'gif';
+    case 'image/webp':
+      return 'webp';
+    case 'image/avif':
+      return 'avif';
+    case 'image/heic':
+      return 'heic';
+    case 'image/heif':
+      return 'heif';
+    case 'image/bmp':
+      return 'bmp';
+    case 'image/svg+xml':
+      return 'svg';
+    default:
+      return 'webp';
+  }
+}
 
 export function MessageImage({
   id,
@@ -27,6 +54,20 @@ export function MessageImage({
   const [error, setError] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [retry, setRetry] = useState(0);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const lightboxRef = useRef<HTMLDivElement>(null);
+
+  const closeLightbox = useCallback(() => {
+    setExpanded(false);
+    const previous = previousFocusRef.current;
+    previousFocusRef.current = null;
+    queueMicrotask(() => {
+      if (previous?.isConnected) {
+        previous.focus({ preventScroll: true });
+      }
+    });
+  }, []);
+
   useEffect(() => {
     const abort = new AbortController();
     let handle: MediaCacheHandle | null = null;
@@ -51,14 +92,29 @@ export function MessageImage({
       handle?.release();
     };
   }, [id, token, retry, previewPath]);
+
   useEffect(() => {
     if (!expanded) return;
-    const close = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setExpanded(false);
+    const node = lightboxRef.current;
+    const handleWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        closeLightbox();
+      }
     };
-    window.addEventListener('keydown', close);
-    return () => window.removeEventListener('keydown', close);
-  }, [expanded]);
+    window.addEventListener('keydown', handleWindowKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleWindowKeyDown, true);
+      const previous = previousFocusRef.current;
+      queueMicrotask(() => {
+        if (node && !node.isConnected && previous?.isConnected) {
+          previousFocusRef.current = null;
+          previous.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, [expanded, closeLightbox]);
   if (error)
     return (
       <button
@@ -94,34 +150,54 @@ export function MessageImage({
         type="button"
         className="message-image"
         aria-label={thumbnail ? `查看大图：${alt}` : '查看大图'}
-        onClick={() => (onOpen ? onOpen() : setExpanded(true))}
+        onClick={() => {
+          if (onOpen) {
+            onOpen();
+            return;
+          }
+          previousFocusRef.current = document.activeElement as HTMLElement | null;
+          setExpanded(true);
+        }}
       >
         <img src={url} alt={alt} width={info.width} height={info.height} />
       </button>
       {!hideDownload && (
-        <a className="image-download" href={url} download={`SyncBox-${id}.webp`}>
+        <a
+          className="image-download"
+          href={url}
+          download={`SyncBox-${id}.${imageExtension(info.mimeType)}`}
+        >
           <Download size={15} /> 保存图片
         </a>
       )}
       {expanded &&
         createPortal(
           <div
+            ref={lightboxRef}
             className="image-lightbox"
             role="dialog"
             aria-modal="true"
             aria-label="图片预览"
+            tabIndex={-1}
             onContextMenu={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
+            onKeyDown={(event) => {
+              event.stopPropagation();
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                closeLightbox();
+              }
+            }}
             onClick={(event) => {
               event.stopPropagation();
-              if (event.target === event.currentTarget) setExpanded(false);
+              if (event.target === event.currentTarget) closeLightbox();
             }}
           >
             <button
               type="button"
               autoFocus
               aria-label="关闭图片预览"
-              onClick={() => setExpanded(false)}
+              onClick={closeLightbox}
             >
               <X />
             </button>

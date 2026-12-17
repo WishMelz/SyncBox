@@ -58,6 +58,7 @@ struct SettingsView: View {
                         Toggle("自动清理闲置文件", isOn: $enabled)
                         TextField("闲置天数（1–3650）", text: $days).disabled(!enabled)
                         Button("保存清理设置") { run {
+                            guard let api = connection.api else { return }
                             guard let value = Int(days), (1...3650).contains(value) else { throw APIError(message: "请输入 1–3650 天") }
                             let _: AppSettings = try await api.send("/settings/cleanup", method: "PATCH", body: CleanupInput(enabled: enabled, idleDays: value))
                             try await load(); notice = "清理设置已保存"
@@ -157,6 +158,7 @@ struct SettingsView: View {
             .alert("永久删除所有数据？", isPresented: $confirmingReset) {
                 Button("取消", role: .cancel) {}
                 Button("永久删除", role: .destructive) { run {
+                    guard let api = connection.api else { return }
                     var body = security; body["confirmation"] = confirmation
                     _ = try await api.request("/settings/data", method: "DELETE", query: [:], body: JSONEncoder().encode(body))
                     if !embedded { dismiss() }
@@ -171,7 +173,6 @@ struct SettingsView: View {
                 } }
             } message: { Text("将撤销本设备当前登录，未发送的草稿不会保留。") }
     }
-    private var api: APIClient { connection.api! }
     private var security: [String: String] {
         var body = ["password": password]
         if !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { body["code"] = code.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -179,10 +180,12 @@ struct SettingsView: View {
     }
     private func clearSecurity() { password = ""; code = ""; secret = nil; otpauthUri = nil }
     private func load() async throws {
+        guard let api = connection.api else { return }
         let value: AppSettings = try await api.get("/settings")
         settings = value; enabled = value.cleanup.enabled; days = String(value.cleanup.idleDays)
     }
     private func changeTwoFactor() async throws {
+        guard let api = connection.api else { return }
         if settings?.twoFactorEnabled == true {
             let _: AppSettings = try await api.send("/settings/two-factor/disable", body: security)
             clearSecurity(); try await load(); notice = "两步认证已关闭"

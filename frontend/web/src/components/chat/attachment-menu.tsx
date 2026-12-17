@@ -15,12 +15,12 @@ export function AttachmentMenu({
       <DropdownMenu.Trigger asChild>
         <button
           type="button"
-          className="icon-btn composer-attach"
-          aria-label="添加附件"
-          title="添加图片或文件"
+          className="composer-attach-subtle"
+          aria-label="添加图片或文件"
+          title="添加图片或文件（支持拖拽或 Ctrl+V 粘贴图片）"
           disabled={disabled}
         >
-          <Paperclip size={23} />
+          <Paperclip size={15} aria-hidden="true" />
         </button>
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
@@ -28,15 +28,15 @@ export function AttachmentMenu({
           className="conversation-context-menu attachment-menu"
           side="top"
           align="start"
-          sideOffset={12}
+          sideOffset={10}
           collisionPadding={12}
         >
           <DropdownMenu.Item onSelect={onImages}>
-            <ImagePlus size={20} />
+            <ImagePlus size={18} />
             图片
           </DropdownMenu.Item>
           <DropdownMenu.Item onSelect={onFiles}>
-            <FolderOpen size={20} />
+            <FolderOpen size={18} />
             文件
           </DropdownMenu.Item>
           <DropdownMenu.Separator />

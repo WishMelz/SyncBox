@@ -1,13 +1,13 @@
 import { Module } from '@nestjs/common';
 import { AuthModule } from '../auth/auth.module';
-import { MessagesService } from '../messages/messages.service';
+import { MessagesModule } from '../messages/messages.module';
 import { ConversationsService } from './conversations.service';
 import { ConversationsController } from './conversations.controller';
 import { ContentLengthGuard } from './content-length.guard';
 
 @Module({
-  imports: [AuthModule],
+  imports: [AuthModule, MessagesModule],
   controllers: [ConversationsController],
-  providers: [ConversationsService, MessagesService, ContentLengthGuard],
+  providers: [ConversationsService, ContentLengthGuard],
 })
 export class ConversationsModule {}

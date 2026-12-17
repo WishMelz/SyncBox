@@ -15,6 +15,12 @@ interface InFlightRequest {
   promise: Promise<Blob>;
   subscribers: number;
   controller: AbortController;
+  invalidated: boolean;
+}
+
+interface PendingAcquire {
+  key: string;
+  invalidated: boolean;
 }
 
 export interface MediaCacheHandle {
@@ -52,6 +58,7 @@ export class MediaCache {
   private readonly origin: () => string;
   private readonly entries = new Map<string, CacheEntry>();
   private readonly inFlight = new Map<string, InFlightRequest>();
+  private readonly pendingAcquires = new Set<PendingAcquire>();
   private totalBytes = 0;
 
   constructor(options: MediaCacheOptions = {}) {
@@ -74,6 +81,18 @@ export class MediaCache {
     return `${this.origin()}|${token}|${path}`;
   }
 
+  private matchesPathPrefix(key: string, pathPrefix: string): boolean {
+    const parts = key.split('|');
+    const entryPath = parts.length >= 3 ? parts.slice(2).join('|') : '';
+    if (!entryPath) return false;
+    if (pathPrefix.endsWith('/')) return entryPath.startsWith(pathPrefix);
+    return (
+      entryPath === pathPrefix ||
+      entryPath.startsWith(`${pathPrefix}/`) ||
+      entryPath.startsWith(`${pathPrefix}?`)
+    );
+  }
+
   async acquire(token: string, path: string, signal?: AbortSignal): Promise<MediaCacheHandle> {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
@@ -86,8 +105,15 @@ export class MediaCache {
       return this.retain(cached);
     }
 
-    const blob = await this.fetchCoalesced(key, token, path, signal);
-    if (signal?.aborted) {
+    const pending: PendingAcquire = { key, invalidated: false };
+    this.pendingAcquires.add(pending);
+    let blob: Blob;
+    try {
+      blob = await this.fetchCoalesced(key, token, path, signal);
+    } finally {
+      this.pendingAcquires.delete(pending);
+    }
+    if (signal?.aborted || pending.invalidated) {
       throw new DOMException('Aborted', 'AbortError');
     }
 
@@ -126,12 +152,21 @@ export class MediaCache {
   }
 
   invalidatePath(pathPrefix: string) {
-    const marker = `|${pathPrefix}`;
     for (const [key, entry] of [...this.entries]) {
-      const idx = key.lastIndexOf('|');
-      const entryPath = idx >= 0 ? key.slice(idx + 1) : '';
-      if (key.includes(marker) && entryPath.startsWith(pathPrefix)) {
+      if (this.matchesPathPrefix(key, pathPrefix)) {
         this.removeEntry(entry);
+      }
+    }
+    for (const [key, req] of [...this.inFlight]) {
+      if (this.matchesPathPrefix(key, pathPrefix)) {
+        req.invalidated = true;
+        req.controller.abort();
+        this.inFlight.delete(key);
+      }
+    }
+    for (const pending of this.pendingAcquires) {
+      if (this.matchesPathPrefix(pending.key, pathPrefix)) {
+        pending.invalidated = true;
       }
     }
   }
@@ -148,9 +183,13 @@ export class MediaCache {
       this.removeEntry(entry);
     }
     for (const req of this.inFlight.values()) {
+      req.invalidated = true;
       req.controller.abort();
     }
     this.inFlight.clear();
+    for (const pending of this.pendingAcquires) {
+      pending.invalidated = true;
+    }
   }
 
   private retain(entry: CacheEntry): MediaCacheHandle {
@@ -206,7 +245,7 @@ export class MediaCache {
           this.inFlight.delete(key);
         }
       });
-      flight = { promise, subscribers: 0, controller };
+      flight = { promise, subscribers: 0, controller, invalidated: false };
       this.inFlight.set(key, flight);
     }
     flight.subscribers += 1;
@@ -231,6 +270,10 @@ export class MediaCache {
           signal?.removeEventListener('abort', onAbort);
           if (settled) return;
           settled = true;
+          if (current.invalidated) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
           resolve(blob);
         },
         (error) => {

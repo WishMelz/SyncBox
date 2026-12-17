@@ -90,3 +90,68 @@ test('refreshLatest fetches only 1 page even when multiple older pages are loade
   assert.equal(history.state.data.items[0].id, '009');
   assert.equal(history.state.data.total, 9);
 });
+
+test('multi-page refresh preserves first page total when subsequent pages omit total after deletions', async () => {
+  const messages = Array.from({ length: 9 }, (_, n) => ({
+    id: String(n).padStart(3, '0'),
+    createdAt: '2026-11-09T00:00:00.000Z',
+    content: `${n}`,
+  }));
+  let current = [...messages];
+  const calls = [];
+  const history = new MessageHistory(async (options) => {
+    calls.push(options);
+    const items = current
+      .filter(
+        (m) =>
+          (!options.before || messageCursor(m) < options.before) &&
+          (!options.since || messageCursor(m) >= options.since),
+      )
+      .reverse();
+    const slice = items.slice(0, 3);
+    const hasMore = items.length > 3;
+    const nextCursor = hasMore ? messageCursor(items[2]) : null;
+    if (options.includeTotal === false) {
+      return { items: slice, page: 1, hasMore, nextCursor };
+    }
+    return {
+      items: slice,
+      total: current.length,
+      page: 1,
+      totalPages: Math.ceil(current.length / 3),
+      hasMore,
+      nextCursor,
+    };
+  });
+
+  await history.refresh();
+  await history.loadOlder();
+  await history.loadOlder();
+  assert.equal(history.state.data.items.length, 9);
+  assert.equal(history.state.data.total, 9);
+  assert.equal(history.state.hasOlder, false);
+
+  // Server deletes 3 messages (008, 005, 002); remaining 6 messages span 2 pages on refresh().
+  current = current.filter((m) => !['008', '005', '002'].includes(m.id));
+  calls.length = 0;
+  await history.refresh();
+
+  assert.equal(calls.length, 2, 'refresh should fetch 2 pages for 6 remaining messages');
+  assert.equal(calls[0].includeTotal, undefined);
+  assert.equal(calls[1].includeTotal, false);
+  assert.equal(history.state.data.items.length, 6);
+  assert.equal(history.state.data.total, 6);
+  assert.equal(history.state.data.totalPages, 2);
+  assert.equal(history.state.hasOlder, false);
+
+  // Add an older message below the current window so total (7) > loaded (6) across 2 refresh pages.
+  current = [
+    { id: '0000', createdAt: '2026-11-08T00:00:00.000Z', content: 'older' },
+    ...current,
+  ];
+  await history.refresh();
+  assert.equal(history.state.data.items.length, 6);
+  assert.equal(history.state.data.total, 7);
+  assert.equal(history.state.data.totalPages, 3);
+  assert.equal(history.state.hasOlder, true);
+});

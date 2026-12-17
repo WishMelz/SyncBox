@@ -17,11 +17,16 @@ export function ConfirmDialog({
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
-    const dialog = ref.current!;
-    dialog.showModal();
+    const dialog = ref.current;
+    if (!dialog) return;
+    if (!dialog.open) dialog.showModal();
     return () => {
-      dialog.close();
-      before?.focus();
+      if (dialog.open) dialog.close();
+      queueMicrotask(() => {
+        if (!dialog.isConnected && before?.isConnected) {
+          before.focus({ preventScroll: true });
+        }
+      });
     };
   }, []);
   return (
@@ -29,6 +34,8 @@ export function ConfirmDialog({
       ref={ref}
       className="confirm-dialog"
       aria-labelledby="confirm-title"
+      onClick={(event) => event.stopPropagation()}
+      onPointerDown={(event) => event.stopPropagation()}
       onKeyDown={(event) => event.stopPropagation()}
       onCancel={(e) => {
         e.preventDefault();

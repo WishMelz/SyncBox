@@ -3,6 +3,7 @@ import { Laptop, Copy, Fingerprint } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { devicesApi, type Device } from '@/services/devices';
 import { ApiError } from '@/services/api';
+import { copyText } from '@/lib/clipboard';
 
 export function CurrentDeviceSettings({
   token,
@@ -90,8 +91,10 @@ export function CurrentDeviceSettings({
   }
   async function copyId() {
     if (!device) return;
+    setError('');
+    setNotice('');
     try {
-      await navigator.clipboard.writeText(device.id);
+      await copyText(device.id);
       setNotice('设备 ID 已复制');
     } catch {
       setError('复制失败，请选中设备 ID 手动复制。');

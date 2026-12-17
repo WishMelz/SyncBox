@@ -94,6 +94,8 @@ export class MessageHistory<T extends HistoryMessage> {
       const oldest = this.reloadLatest ? undefined : this.state.data.items.at(-1);
       const since = oldest && messageCursor(oldest);
       let page = await this.fetchPage({ since });
+      let firstPageTotal = page.total;
+      let firstPageTotalPages = page.totalPages;
       let items = page.items;
       const cursors = new Set<string>();
       while (since && page.hasMore && page.nextCursor) {
@@ -102,16 +104,22 @@ export class MessageHistory<T extends HistoryMessage> {
         page = await this.fetchPage({ since, before: page.nextCursor, includeTotal: false });
         items = mergeHistory(items, page.items);
       }
-      const initialTotal = page.total ?? items.length;
+      const initialTotal = firstPageTotal ?? page.total ?? items.length;
       if (!items.length && initialTotal > 0 && since) {
         page = await this.fetchPage({});
+        firstPageTotal = page.total;
+        firstPageTotalPages = page.totalPages;
         items = page.items;
       }
       if (epoch !== this.epoch) return;
       this.reloadLatest = false;
       const merged = mergeHistory(items);
-      const total = page.total ?? Math.max(merged.length, this.state.data.total);
-      const totalPages = page.totalPages ?? Math.ceil(total / 30);
+      const resolvedTotal = firstPageTotal ?? page.total;
+      const total =
+        resolvedTotal !== undefined
+          ? Math.max(merged.length, resolvedTotal)
+          : Math.max(merged.length, this.state.data.total);
+      const totalPages = firstPageTotalPages ?? page.totalPages ?? Math.ceil(total / 30);
       this.update({
         data: { ...page, items: merged, total, totalPages },
         ready: true,

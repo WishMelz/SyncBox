@@ -8,6 +8,8 @@ import {
 
 const HEARTBEAT_TIMEOUT_MS = 45_000;
 const COALESCE_MS = 150;
+const INITIAL_BACKOFF_MS = 3_000;
+const MAX_BACKOFF_MS = 30_000;
 
 export function useSyncEvents({
   token,
@@ -21,17 +23,18 @@ export function useSyncEvents({
   onExpired: () => void;
 }) {
   const [sseHealthy, setSseHealthy] = useState(false);
-  const [lastEventAt, setLastEventAt] = useState<number | null>(null);
   const handlersRef = useRef({ onBatch, onReconnect, onExpired });
   handlersRef.current = { onBatch, onReconnect, onExpired };
 
   useEffect(() => {
     let stopped = false;
+    let expired = false;
+    let connected = false;
     let retryTimer: number | undefined;
     let coalesceTimer: number | undefined;
     let activeController: AbortController | null = null;
     let pendingBatch = createSyncBatch();
-    let backoffMs = 3_000;
+    let backoffMs = INITIAL_BACKOFF_MS;
     let hasConnectedOnce = false;
 
     const flushBatch = () => {
@@ -52,8 +55,16 @@ export function useSyncEvents({
       }
     };
 
+    const clearRetryTimer = () => {
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+    };
+
     const connect = async () => {
-      if (stopped) return;
+      if (stopped || expired) return;
+      clearRetryTimer();
       const controller = new AbortController();
       activeController = controller;
       let timeoutId: number | undefined;
@@ -71,6 +82,8 @@ export function useSyncEvents({
           signal: controller.signal,
         });
         if (response.status === 401) {
+          expired = true;
+          connected = false;
           setSseHealthy(false);
           handlersRef.current.onExpired();
           return;
@@ -78,9 +91,9 @@ export function useSyncEvents({
         if (!response.ok || !response.body) {
           throw new Error('event stream unavailable');
         }
+        connected = true;
         setSseHealthy(true);
-        setLastEventAt(Date.now());
-        backoffMs = 3_000;
+        backoffMs = INITIAL_BACKOFF_MS;
         const isReconnect = hasConnectedOnce;
         hasConnectedOnce = true;
         if (isReconnect) {
@@ -93,7 +106,6 @@ export function useSyncEvents({
           resetHeartbeatTimeout();
           const chunk = await reader.read();
           if (chunk.done) throw new Error('event stream closed');
-          setLastEventAt(Date.now());
           buffer += decoder.decode(chunk.value, { stream: true });
           const parsed = parseSseFrames(buffer);
           buffer = parsed.rest;
@@ -102,26 +114,55 @@ export function useSyncEvents({
           }
         }
       } catch {
-        if (!stopped) {
+        connected = false;
+        if (activeController === controller) activeController = null;
+        if (!stopped && !expired) {
           setSseHealthy(false);
-          const delay = backoffMs;
-          backoffMs = Math.min(backoffMs * 2, 30_000);
-          retryTimer = window.setTimeout(() => void connect(), delay);
+          const baseDelay = backoffMs;
+          backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
+          const jitter = Math.round(baseDelay * (Math.random() * 0.25));
+          retryTimer = window.setTimeout(() => {
+            retryTimer = undefined;
+            void connect();
+          }, baseDelay + jitter);
         }
       } finally {
+        connected = false;
         if (timeoutId !== undefined) window.clearTimeout(timeoutId);
         if (activeController === controller) activeController = null;
       }
     };
 
+    const reconnectImmediatelyIfDisconnected = () => {
+      if (stopped || expired || connected) return;
+      if (retryTimer !== undefined || !activeController) {
+        clearRetryTimer();
+        backoffMs = INITIAL_BACKOFF_MS;
+        void connect();
+      }
+    };
+
+    const handleOnline = () => {
+      reconnectImmediatelyIfDisconnected();
+    };
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        reconnectImmediatelyIfDisconnected();
+      }
+    };
+
+    window.addEventListener('online', handleOnline);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     void connect();
     return () => {
       stopped = true;
+      window.removeEventListener('online', handleOnline);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       activeController?.abort();
-      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+      clearRetryTimer();
       if (coalesceTimer !== undefined) window.clearTimeout(coalesceTimer);
     };
   }, [token]);
 
-  return { sseHealthy, lastEventAt };
+  return { sseHealthy };
 }

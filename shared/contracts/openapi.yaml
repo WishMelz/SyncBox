@@ -3,7 +3,7 @@
   "info": {
     "title": "SyncBox API",
     "version": "0.6.0",
-    "description": "Same-account multi-device messaging. Bearer session tokens expire after 7 days. See docs/api/README.md for semantics."
+    "description": "Same-account multi-device messaging. Bearer session tokens last 365 days with sliding renewal on authenticated activity and remain revocable on logout, device removal, 2FA changes, or reset. See docs/api/README.md for semantics."
   },
   "servers": [{ "url": "/api/v1" }],
   "security": [{ "bearerAuth": [] }],

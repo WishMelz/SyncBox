@@ -38,7 +38,15 @@ class _SettingsPageState extends State<SettingsPage> {
   String? error, notice, secret, otpauthUri;
   List<String> recovery = [];
   int _settingsRevision = 0;
-  ApiClient get api => widget.connection.api!;
+  ApiClient? get _api => widget.connection.api;
+  ApiClient _requireApi() {
+    final client = _api;
+    if (client == null) {
+      throw const ApiException('当前未连接到服务');
+    }
+    return client;
+  }
+
   void reportNavigationLock() {
     final locked = busy || recovery.isNotEmpty;
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -50,7 +58,7 @@ class _SettingsPageState extends State<SettingsPage> {
     if (!mounted) return;
     if (widget.workspace.settingsRevision != _settingsRevision) {
       _settingsRevision = widget.workspace.settingsRevision;
-      if (!busy && widget.workspace.settingsOpen) {
+      if (!busy && widget.workspace.settingsOpen && _api != null) {
         unawaited(run(load));
       }
     }
@@ -81,7 +89,9 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> load() async {
-    final data = await api.request('/settings') as Map<String, dynamic>;
+    final client = _api;
+    if (client == null) return;
+    final data = await client.request('/settings') as Map<String, dynamic>;
     if (!mounted) return;
     settings = data;
     cleanup = data['cleanup']['enabled'] == true;
@@ -155,7 +165,7 @@ class _SettingsPageState extends State<SettingsPage> {
   }
 
   Future<void> downloadBackup() => run(() async {
-    final backup = await api.downloadBackup();
+    final backup = await _requireApi().downloadBackup();
     var saved = false;
     if (Platform.isAndroid) {
       saved =
@@ -178,8 +188,11 @@ class _SettingsPageState extends State<SettingsPage> {
   });
 
   Future<void> changeTwoFactor() async {
-    if (settings!['twoFactorEnabled'] == true) {
-      await api.request(
+    final current = settings;
+    if (current == null) return;
+    final client = _requireApi();
+    if (current['twoFactorEnabled'] == true) {
+      await client.request(
         '/settings/two-factor/disable',
         method: 'POST',
         body: security,
@@ -188,7 +201,7 @@ class _SettingsPageState extends State<SettingsPage> {
       notice = '两步认证已关闭';
       await load();
     } else if (secret == null) {
-      final data = await api.request(
+      final data = await client.request(
         '/settings/two-factor/setup',
         method: 'POST',
         body: security,
@@ -197,7 +210,7 @@ class _SettingsPageState extends State<SettingsPage> {
       otpauthUri = data['otpauthUri'] as String?;
       code.clear();
     } else {
-      final data = await api.request(
+      final data = await client.request(
         '/settings/two-factor/enable',
         method: 'POST',
         body: security,
@@ -228,7 +241,7 @@ class _SettingsPageState extends State<SettingsPage> {
     );
     if (confirmed != true || !mounted) return;
     await run(() async {
-      await api.request(
+      await _requireApi().request(
         '/settings/data',
         method: 'DELETE',
         body: {...security, 'confirmation': confirmation.text},
@@ -382,7 +395,7 @@ class _SettingsPageState extends State<SettingsPage> {
                           if (value == null || value < 1 || value > 3650) {
                             throw const ApiException('请输入 1–3650 天');
                           }
-                          await api.request(
+                          await _requireApi().request(
                             '/settings/cleanup',
                             method: 'PATCH',
                             body: {'enabled': cleanup, 'idleDays': value},
@@ -419,7 +432,11 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 if (secret != null) ...[
                   const SizedBox(height: 12),
-                  const Text('在验证器中手动添加下方密钥，或点击直接跳转验证器，再输入生成的 6 位验证码。密钥有效期 10 分钟。'),
+                  Text(
+                    widget.connection.platform == 'android'
+                        ? '在验证器中手动添加下方密钥，或点击直接跳转验证器，再输入生成的 6 位验证码。密钥有效期 10 分钟。'
+                        : '在验证器中手动添加下方密钥，再输入生成的 6 位验证码。密钥有效期 10 分钟。',
+                  ),
                   SelectableText(
                     secret!,
                     style: const TextStyle(fontFamily: 'monospace'),
@@ -427,7 +444,9 @@ class _SettingsPageState extends State<SettingsPage> {
                   Wrap(
                     spacing: 8,
                     children: [
-                      if (otpauthUri != null && otpauthUri!.isNotEmpty)
+                      if (widget.connection.platform == 'android' &&
+                          otpauthUri != null &&
+                          otpauthUri!.isNotEmpty)
                         TextButton.icon(
                           onPressed: busy ? null : openOtpauth,
                           icon: const Icon(Icons.open_in_new, size: 18),

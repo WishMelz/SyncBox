@@ -13,7 +13,17 @@ async function bootstrap() {
   const config = app.get(ConfigService);
   const staticDir = config.get<string>('STATIC_DIR');
   if (staticDir) {
-    app.useStaticAssets(staticDir, { index: false });
+    app.useStaticAssets(staticDir, {
+      index: false,
+      setHeaders: (res: { setHeader: (name: string, value: string) => void }, filePath: string) => {
+        const normalized = filePath.replace(/\\/g, '/');
+        if (normalized.includes('/assets/')) {
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        } else {
+          res.setHeader('Cache-Control', 'no-cache');
+        }
+      },
+    });
   }
 
   // Initialize Nest before adding the SPA fallback so API routes keep priority.
@@ -24,7 +34,10 @@ async function bootstrap() {
     httpServer.use(
       (
         request: { method?: string; path?: string },
-        response: { sendFile: (path: string) => void },
+        response: {
+          setHeader: (name: string, value: string) => void;
+          sendFile: (path: string) => void;
+        },
         next: () => void,
       ) => {
         if (
@@ -35,6 +48,7 @@ async function bootstrap() {
           next();
           return;
         }
+        response.setHeader('Cache-Control', 'no-cache');
         response.sendFile(indexPath);
       },
     );

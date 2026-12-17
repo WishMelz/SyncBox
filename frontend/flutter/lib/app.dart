@@ -4,10 +4,37 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'features/connection/connection_controller.dart';
 import 'features/connection/connection_page.dart';
 import 'features/workspace/workspace_page.dart';
+import 'platform/windows_tray.dart';
 
-class SyncBoxApp extends StatelessWidget {
+class SyncBoxApp extends StatefulWidget {
   const SyncBoxApp({super.key, required this.connection});
   final ConnectionController connection;
+
+  @override
+  State<SyncBoxApp> createState() => _SyncBoxAppState();
+}
+
+class _SyncBoxAppState extends State<SyncBoxApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.detached) {
+      WindowsTrayController.disposeIfInitialized();
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    WindowsTrayController.disposeIfInitialized();
+    super.dispose();
+  }
+
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'SyncBox',
@@ -24,12 +51,19 @@ class SyncBoxApp extends StatelessWidget {
       ),
     ),
     home: ListenableBuilder(
-      listenable: connection,
-      builder: (context, _) => connection.stage == ConnectionStage.workspace
-          ? WorkspacePage(key: ValueKey(connection.api), connection: connection)
+      listenable: widget.connection,
+      builder: (context, _) =>
+          widget.connection.stage == ConnectionStage.workspace &&
+              widget.connection.api != null
+          ? WorkspacePage(
+              key: ValueKey(widget.connection.api),
+              connection: widget.connection,
+            )
           : ConnectionPage(
-              key: ValueKey('${connection.stage}:${connection.serverText}'),
-              connection: connection,
+              key: ValueKey(
+                '${widget.connection.stage}:${widget.connection.serverText}',
+              ),
+              connection: widget.connection,
             ),
     ),
   );

@@ -333,4 +333,57 @@ final class ReliableSyncTests: XCTestCase {
         XCTAssertEqual(seenProgress.items.last?.percent, 100)
     }
 
+    func testSaveAnnotationReleasesMutationLockOnSuccessAndError() async throws {
+        var shouldFail = false
+        let api = MockAPI { _, method, _, _ in
+            if method == "PATCH" {
+                if shouldFail { throw APIError(message: "failed", status: 500) }
+                return Data("{\"id\":\"m1\",\"content\":\"one\",\"annotation\":\"note\",\"createdAt\":\"2026-11-09T00:00:00.000Z\",\"isStarred\":false}".utf8)
+            }
+            return Data("{\"items\":[],\"page\":1,\"totalPages\":0,\"total\":0}".utf8)
+        }
+        let model = WorkspaceModel(api: api, onUnauthorized: {})
+        let message = Message(id: "m1", content: "one", createdAt: "2026-11-09T00:00:00.000Z", isStarred: false, senderDevice: nil)
+        try await model.saveAnnotation(message, text: "note")
+        XCTAssertFalse(model.isMutatingMessage("m1"))
+
+        shouldFail = true
+        do {
+            try await model.saveAnnotation(message, text: "note2")
+            XCTFail("Must throw on server error")
+        } catch {
+            XCTAssertFalse(model.isMutatingMessage("m1"))
+        }
+    }
+
+    func testWorkspaceModelDeinitCancelsEventsStream() async {
+        let started = expectation(description: "events started")
+        let terminated = expectation(description: "events terminated")
+        final class DeinitTransport: APITransport, @unchecked Sendable {
+            let onStart: @Sendable () -> Void
+            let onTerminate: @Sendable () -> Void
+            init(onStart: @escaping @Sendable () -> Void, onTerminate: @escaping @Sendable () -> Void) {
+                self.onStart = onStart
+                self.onTerminate = onTerminate
+            }
+            func events() -> AsyncThrowingStream<SyncEvent, Error> {
+                AsyncThrowingStream { continuation in
+                    onStart()
+                    continuation.onTermination = { [onTerminate] _ in
+                        onTerminate()
+                    }
+                }
+            }
+            func request(_ path: String, method: String, query: [String: String], body: Data?, contentType: String) async throws -> Data {
+                Data("{\"items\":[],\"page\":1,\"totalPages\":0,\"total\":0}".utf8)
+            }
+        }
+        let transport = DeinitTransport(onStart: { started.fulfill() }, onTerminate: { terminated.fulfill() })
+        var model: WorkspaceModel? = WorkspaceModel(api: transport, onUnauthorized: {})
+        model?.startEvents()
+        await fulfillment(of: [started], timeout: 3)
+        model = nil
+        await fulfillment(of: [terminated], timeout: 3)
+    }
+
 }

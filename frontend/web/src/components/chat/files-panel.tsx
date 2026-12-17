@@ -46,6 +46,7 @@ export function FilesPanel({
   const [fileToDelete, setFileToDelete] = useState<FileItem | null>(null);
   const [deleting, setDeleting] = useState(false);
   const panel = useRef<HTMLElement>(null);
+  const backdropPointerDownRef = useRef(false);
   const lastFilterKey = useRef('');
   const expire = useRef(onExpired);
   expire.current = onExpired;
@@ -53,7 +54,9 @@ export function FilesPanel({
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     panel.current?.focus();
-    return () => previous?.focus();
+    return () => {
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
   }, []);
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -135,7 +138,19 @@ export function FilesPanel({
   }
 
   return (
-    <div className="favorites-backdrop" onClick={onClose}>
+    <div
+      className="favorites-backdrop"
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        const startedOnBackdrop = backdropPointerDownRef.current;
+        backdropPointerDownRef.current = false;
+        if (startedOnBackdrop && event.target === event.currentTarget && !deleting && !fileToDelete) {
+          onClose();
+        }
+      }}
+    >
       <section
         ref={panel}
         tabIndex={-1}
@@ -145,7 +160,26 @@ export function FilesPanel({
         aria-labelledby="files-title"
         onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
-          if (event.key === 'Escape') onClose();
+          if (event.key === 'Escape' && !deleting && !fileToDelete) onClose();
+          if (event.key === 'Tab') {
+            const nodes = [
+              ...(panel.current?.querySelectorAll<HTMLElement>(
+                'button:not(:disabled),input:not(:disabled),select:not(:disabled),a[href]',
+              ) ?? []),
+            ];
+            const first = nodes[0],
+              last = nodes[nodes.length - 1];
+            if (
+              event.shiftKey &&
+              (document.activeElement === first || document.activeElement === panel.current)
+            ) {
+              event.preventDefault();
+              last?.focus();
+            } else if (!event.shiftKey && document.activeElement === last) {
+              event.preventDefault();
+              first?.focus();
+            }
+          }
         }}
       >
         <header className="favorites-header">
@@ -304,17 +338,17 @@ export function FilesPanel({
             </button>
           </div>
         )}
+        {fileToDelete && (
+          <ConfirmDialog
+            title="删除这个文件？"
+            confirmLabel="删除文件"
+            onCancel={() => !deleting && setFileToDelete(null)}
+            onConfirm={() => void removeFile(fileToDelete)}
+          >
+            “{fileToDelete.name}”会从这条消息和所有设备中移除，消息文字会保留。
+          </ConfirmDialog>
+        )}
       </section>
-      {fileToDelete && (
-        <ConfirmDialog
-          title="删除这个文件？"
-          confirmLabel="删除文件"
-          onCancel={() => !deleting && setFileToDelete(null)}
-          onConfirm={() => void removeFile(fileToDelete)}
-        >
-          “{fileToDelete.name}”会从这条消息和所有设备中移除，消息文字会保留。
-        </ConfirmDialog>
-      )}
     </div>
   );
 }

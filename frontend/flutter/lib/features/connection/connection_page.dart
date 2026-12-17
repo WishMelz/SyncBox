@@ -128,6 +128,16 @@ class _ConnectionPageState extends State<ConnectionPage> {
                         ),
                       ),
                       const SizedBox(height: 12),
+                      if (c.hasSavedToken) ...[
+                        Text(
+                          '已保留当前服务的登录状态，重新连接将自动恢复登录。',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: Theme.of(context).colorScheme.primary,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                      ],
                       const Text(
                         '填写站点地址，不含 /api。Android 模拟器访问本机可用 http://10.0.2.2:3000；真机需使用可访问的局域网地址。',
                         style: TextStyle(fontSize: 12, color: Colors.grey),

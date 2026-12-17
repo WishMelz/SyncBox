@@ -21,56 +21,168 @@ class ConnectionController extends ChangeNotifier {
   String serverText = '', username = '', deviceName = '';
   String? _deviceId;
   String? get deviceId => _deviceId;
+  bool _pendingSessionSync = false;
+  bool _syncingSession = false;
+  bool get pendingSessionSync => _pendingSessionSync;
+  bool get hasSavedToken => (api?.token ?? '').isNotEmpty;
   ApiClient? api;
 
   Future<void> restore() => _run(() async {
     final saved = await store.read();
     if (saved == null) return;
-    serverText = saved['server'] as String;
+    final savedServer = saved['server'];
+    if (savedServer is! String || savedServer.isEmpty) return;
+    serverText = savedServer;
     allowHttp = saved['allowHttp'] == true;
     deviceName = saved['deviceName'] as String? ?? '';
     _deviceId = saved['deviceId'] as String?;
+    username = saved['username'] as String? ?? '';
     final uri = normalizeServer(serverText);
     if (uri.scheme == 'http' && !allowHttp) {
       throw const ApiException('请确认是否允许连接不加密的 HTTP 服务');
     }
-    api = _factory(uri)..token = saved['token'] as String?;
+    final rawToken = saved['token'] as String?;
+    final savedToken =
+        rawToken != null && rawToken.isNotEmpty ? rawToken : null;
+    api?.close();
+    api = _factory(uri)..token = savedToken;
+    if (savedToken != null) {
+      await _restoreAuthenticatedSession(enterWorkspaceOnOffline: true);
+      return;
+    }
+    await _status();
+  });
+
+  Future<void> _restoreAuthenticatedSession({
+    required bool enterWorkspaceOnOffline,
+  }) async {
+    final Map<String, dynamic> user;
     try {
-      if (api!.token != null) {
-        final user = await api!.request('/auth/me');
-        username = user['username'] as String;
-        _deviceId = user['deviceId'] as String? ?? _deviceId;
-        await _registerDevice();
-        await _persist();
-        stage = ConnectionStage.workspace;
-        return;
-      }
-      await _status();
+      user = await api!.request('/auth/me') as Map<String, dynamic>;
     } on ApiException catch (e) {
       if (e.status == 401) {
         api!.token = null;
+        _pendingSessionSync = false;
         await _persist();
         await _status();
-      } else {
-        rethrow;
+        return;
       }
+      if (enterWorkspaceOnOffline) {
+        // Keep the saved token and authenticated client when the server is
+        // briefly unreachable at launch so workspace SSE/polling can reconnect
+        // and finish /auth/me + device registration automatically.
+        _pendingSessionSync = true;
+        stage = ConnectionStage.workspace;
+        return;
+      }
+      rethrow;
     }
-  });
+    username = user['username'] as String;
+    _deviceId = user['deviceId'] as String? ?? _deviceId;
+    try {
+      await _registerDevice();
+    } on ApiException catch (e) {
+      if (e.status == 401) {
+        api!.token = null;
+        _pendingSessionSync = false;
+        await _persist();
+        await _status();
+        return;
+      }
+      if (enterWorkspaceOnOffline && e.status == null) {
+        // Keep the saved token and enter the workspace when device registration
+        // hits a transient transport error at launch; syncPendingSession() will
+        // complete registration once the connection recovers.
+        _pendingSessionSync = true;
+        stage = ConnectionStage.workspace;
+        return;
+      }
+      rethrow;
+    }
+    _pendingSessionSync = false;
+    await _persist();
+    stage = ConnectionStage.workspace;
+  }
+
+  Future<void> syncPendingSession() async {
+    if (!_pendingSessionSync ||
+        _syncingSession ||
+        stage != ConnectionStage.workspace) {
+      return;
+    }
+    final client = api;
+    if (client == null || client.token == null) return;
+    _syncingSession = true;
+    try {
+      final user = await client.request('/auth/me') as Map<String, dynamic>;
+      if (!identical(api, client)) return;
+      username = user['username'] as String;
+      _deviceId = user['deviceId'] as String? ?? _deviceId;
+      await _registerDevice();
+      if (!identical(api, client)) return;
+      _pendingSessionSync = false;
+      await _persist();
+      notifyListeners();
+    } on ApiException catch (e) {
+      if (!identical(api, client)) return;
+      if (e.status == 401) {
+        await expire();
+      }
+    } catch (_) {
+      // Leave _pendingSessionSync enabled so a later sync retries registration.
+    } finally {
+      _syncingSession = false;
+    }
+  }
+
   Future<void> connect(String address, {bool allowInsecure = false}) =>
       _run(() async {
         final uri = normalizeServer(address);
         if (uri.scheme == 'http' && !allowInsecure) {
           throw const ApiException('HTTP 不加密，请勾选仅在受信任局域网使用');
         }
+        final targetServer = uri.toString();
+        final saved = await store.read();
+        final savedServer = saved?['server'] as String?;
+        final rawSavedToken = saved?['token'] as String?;
+        final savedToken =
+            rawSavedToken != null && rawSavedToken.isNotEmpty
+                ? rawSavedToken
+                : null;
+        final sameServer =
+            (serverText.isNotEmpty && serverText == targetServer) ||
+            (savedServer != null && savedServer == targetServer);
+        final inMemoryToken =
+            (serverText == targetServer && (api?.token ?? '').isNotEmpty)
+                ? api!.token
+                : null;
+        final preservedToken = sameServer
+            ? (inMemoryToken ??
+                  (savedServer == targetServer ? savedToken : null))
+            : null;
+
         allowHttp = allowInsecure;
         api?.close();
         // Credentials and device IDs must never follow a server change.
-        if (serverText != uri.toString()) {
+        if (!sameServer) {
           _deviceId = null;
           username = '';
+          _pendingSessionSync = false;
+        } else if (savedServer == targetServer && saved != null) {
+          _deviceId ??= saved['deviceId'] as String?;
+          if (deviceName.isEmpty) {
+            deviceName = saved['deviceName'] as String? ?? '';
+          }
+          if (username.isEmpty) {
+            username = saved['username'] as String? ?? '';
+          }
         }
-        serverText = uri.toString();
-        api = _factory(uri);
+        serverText = targetServer;
+        api = _factory(uri)..token = preservedToken;
+        if (preservedToken != null) {
+          await _restoreAuthenticatedSession(enterWorkspaceOnOffline: false);
+          return;
+        }
         await _status();
         await _persist();
       });
@@ -104,6 +216,7 @@ class ConnectionController extends ChangeNotifier {
       deviceName = label.trim();
       try {
         await _registerDevice();
+        _pendingSessionSync = false;
         await _persist();
         stage = ConnectionStage.workspace;
       } catch (_) {
@@ -158,8 +271,13 @@ class ConnectionController extends ChangeNotifier {
   }
 
   Future<void> logout() => _run(() async {
-    await api!.request('/auth/logout', method: 'POST');
-    api!.token = null;
+    try {
+      await api?.request('/auth/logout', method: 'POST');
+    } on ApiException catch (e) {
+      if (e.status != 401) rethrow;
+    }
+    api?.token = null;
+    _pendingSessionSync = false;
     await _persist();
     stage = ConnectionStage.credentials;
   });
@@ -169,6 +287,7 @@ class ConnectionController extends ChangeNotifier {
     username = '';
     initialized = false;
     requiresTwoFactor = false;
+    _pendingSessionSync = false;
     error = null;
     await _persist();
     stage = ConnectionStage.credentials;
@@ -177,6 +296,7 @@ class ConnectionController extends ChangeNotifier {
 
   Future<void> expire() => _run(() async {
     api?.token = null;
+    _pendingSessionSync = false;
     await _persist();
     initialized = true;
     stage = ConnectionStage.credentials;
@@ -185,6 +305,7 @@ class ConnectionController extends ChangeNotifier {
   void editServer() {
     api?.close();
     api = null;
+    _pendingSessionSync = false;
     stage = ConnectionStage.server;
     error = null;
     notifyListeners();
@@ -196,6 +317,7 @@ class ConnectionController extends ChangeNotifier {
     'token': api?.token,
     'deviceId': _deviceId,
     'deviceName': deviceName,
+    if (username.isNotEmpty) 'username': username,
   });
   Future<void> _run(Future<void> Function() work) async {
     if (busy) return;

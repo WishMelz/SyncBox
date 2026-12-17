@@ -26,9 +26,22 @@ struct MacQuickPanel: View {
                     } else {
                         Text(connection.error ?? "连接你的服务，开始收发内容。")
                             .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        Button("打开并登录") {
-                            openMainWindow()
-                        }.buttonStyle(.borderedProminent)
+                        if connection.hasSavedSession {
+                            Button("重试连接") {
+                                restoring = true
+                                Task {
+                                    await connection.restore()
+                                    restoring = false
+                                }
+                            }.buttonStyle(.borderedProminent)
+                            Button("打开主窗口") {
+                                openMainWindow()
+                            }.buttonStyle(.bordered)
+                        } else {
+                            Button("打开并登录") {
+                                openMainWindow()
+                            }.buttonStyle(.borderedProminent)
+                        }
                     }
                     Button("退出 SyncBox") { NSApp.terminate(nil) }
                         .buttonStyle(.plain).font(.caption).foregroundStyle(.secondary)

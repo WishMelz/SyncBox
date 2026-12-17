@@ -5,6 +5,20 @@ import { formatBytes } from '@/lib/attachments';
 import { mediaCache, type MediaCacheHandle } from '@/lib/media-cache';
 import type { Attachment } from '@/services/messages';
 
+function isPointerOutsideDialog(
+  dialog: HTMLDialogElement | null,
+  event: { clientX: number; clientY: number },
+): boolean {
+  if (!dialog) return false;
+  const rect = dialog.getBoundingClientRect();
+  return (
+    event.clientX < rect.left ||
+    event.clientX > rect.right ||
+    event.clientY < rect.top ||
+    event.clientY > rect.bottom
+  );
+}
+
 export function AttachmentGalleryViewer({
   messageId,
   files,
@@ -23,57 +37,100 @@ export function AttachmentGalleryViewer({
   onError: (error: unknown) => void;
 }) {
   const file = files[index];
+  const fileId = file?.id ?? '';
   const dialog = useRef<HTMLDialogElement>(null);
   const [preview, setPreview] = useState({ id: '', url: '', error: false });
   const [retry, setRetry] = useState(0);
   const reportError = useRef(onError);
   reportError.current = onError;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const pointerStartedOutsideRef = useRef(false);
   const touch = useRef<{ x: number; y: number } | null>(null);
+
   useEffect(() => {
+    const node = dialog.current;
+    if (!node) return;
     const before = document.activeElement as HTMLElement | null;
-    const node = dialog.current!;
-    node.showModal();
-    return () => {
-      node.close();
-      if (before?.isConnected) before.focus({ preventScroll: true });
+    const handleClose = () => {
+      if (!node.open) onCloseRef.current();
     };
-  }, []);
+    node.addEventListener('close', handleClose);
+    if (!node.open) {
+      node.showModal();
+    }
+    return () => {
+      node.removeEventListener('close', handleClose);
+      if (node.open) node.close();
+      queueMicrotask(() => {
+        if (!node.isConnected && before?.isConnected) {
+          before.focus({ preventScroll: true });
+        }
+      });
+    };
+  }, [Boolean(file)]);
+
   useEffect(() => {
+    if (!fileId) return;
     const abort = new AbortController();
     let handle: MediaCacheHandle | null = null;
-    setPreview({ id: file.id, url: '', error: false });
+    setPreview({ id: fileId, url: '', error: false });
     void mediaCache
-      .acquire(token, `/messages/${messageId}/attachments/${file.id}/preview`, abort.signal)
+      .acquire(
+        token,
+        `/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(fileId)}/preview`,
+        abort.signal,
+      )
       .then((acquired) => {
         if (abort.signal.aborted) {
           acquired.release();
           return;
         }
         handle = acquired;
-        setPreview({ id: file.id, url: acquired.url, error: false });
+        setPreview({ id: fileId, url: acquired.url, error: false });
       })
       .catch((error: unknown) => {
         if (abort.signal.aborted) return;
-        setPreview({ id: file.id, url: '', error: true });
+        setPreview({ id: fileId, url: '', error: true });
         reportError.current(error);
       });
     return () => {
       abort.abort();
       handle?.release();
     };
-  }, [token, messageId, file.id, retry]);
+  }, [token, messageId, fileId, retry]);
+
+  if (!file) return null;
+
   const move = (direction: number) => {
     const next = index + direction;
     if (next >= 0 && next < files.length) onChange(next);
   };
   const current = preview.id === file.id ? preview : null;
+
   return createPortal(
     <dialog
       ref={dialog}
       className="attachment-gallery-viewer"
       aria-label="图片预览"
       onContextMenu={(event) => event.stopPropagation()}
-      onPointerDown={(event) => event.stopPropagation()}
+      onPointerDown={(event) => {
+        event.stopPropagation();
+        if (event.target !== dialog.current) {
+          pointerStartedOutsideRef.current = false;
+          return;
+        }
+        pointerStartedOutsideRef.current = isPointerOutsideDialog(dialog.current, event);
+      }}
+      onPointerUp={(event) => {
+        event.stopPropagation();
+        const startedOutside = pointerStartedOutsideRef.current;
+        pointerStartedOutsideRef.current = false;
+        if (!startedOutside) return;
+        if (isPointerOutsideDialog(dialog.current, event)) {
+          onClose();
+        }
+      }}
       onClick={(event) => event.stopPropagation()}
       onCancel={(event) => {
         event.preventDefault();
@@ -122,7 +179,11 @@ export function AttachmentGalleryViewer({
         }}
       >
         {current?.error ? (
-          <button className="gallery-retry" onClick={() => setRetry((value) => value + 1)}>
+          <button
+            type="button"
+            className="gallery-retry"
+            onClick={() => setRetry((value) => value + 1)}
+          >
             图片加载失败，点击重试
           </button>
         ) : current?.url ? (

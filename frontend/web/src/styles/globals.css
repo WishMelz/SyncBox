@@ -1,17 +1,9 @@
 @import 'tailwindcss';
 @import 'tw-animate-css';
 
-/* Base tokens and shared primitives. Page styles live in focused modules. */
-@import './base.css';
+/* SyncBox Design System — unified entry point (6 focused stylesheets). */
+@import './tokens.css';
 @import './auth.css';
 @import './workspace.css';
-@import './messages.css';
-@import './composer.css';
-@import './dialogs.css';
-@import './responsive.css';
-@import './attachments.css';
-@import './settings.css';
+@import './feed.css';
 @import './panels.css';
-@import './workspace-overrides.css';
-@import './virtual-feed.css';
-@import './responsive-overrides.css';

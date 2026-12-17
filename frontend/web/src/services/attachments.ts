@@ -1,5 +1,5 @@
-import { ApiError } from './api';
-import type { Message } from './messages';
+import { ApiError } from './api.ts';
+import type { Message } from './messages.ts';
 
 export interface UploadProgress {
   loaded: number;
@@ -89,10 +89,10 @@ export function uploadAttachments(
   });
 }
 
-export async function attachmentBlob(token: string, path: string, signal: AbortSignal) {
+export async function attachmentBlob(token: string, path: string, signal?: AbortSignal) {
   const response = await fetch(`/api/v1${path}`, {
     headers: { Authorization: `Bearer ${token}` },
-    signal,
+    ...(signal ? { signal } : {}),
   });
   if (!response.ok)
     throw new ApiError(

@@ -25,7 +25,8 @@ struct Attachment: Decodable, Identifiable {
     var hasPreview: Bool? = nil
     var deletedAt: Double? = nil
 }
-struct PendingFile: Identifiable, Equatable {
+struct PendingFile: Identifiable, Equatable, Sendable {
+    static let draftPrefix = "syncbox-draft-"
     let id: UUID
     let name: String
     let size: Int
@@ -54,6 +55,26 @@ struct PendingFile: Identifiable, Equatable {
     func cleanup() {
         guard ownsFile, let fileURL else { return }
         try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    static func cleanupStaleDraftFiles(
+        olderThan maxAge: TimeInterval = 60 * 60,
+        in directory: URL = FileManager.default.temporaryDirectory,
+        now: Date = Date()
+    ) {
+        let manager = FileManager.default
+        guard let urls = try? manager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsSubdirectoryDescendants]
+        ) else { return }
+        for url in urls where url.lastPathComponent.hasPrefix(draftPrefix) {
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let timestamp = values?.contentModificationDate ?? values?.creationDate
+            if maxAge <= 0 || timestamp.map({ now.timeIntervalSince($0) >= maxAge }) ?? true {
+                try? manager.removeItem(at: url)
+            }
+        }
     }
 
     static func == (lhs: PendingFile, rhs: PendingFile) -> Bool {
@@ -179,9 +200,7 @@ struct Message: Decodable, Identifiable {
     let isStarred: Bool
     let senderDevice: SenderDevice?
     var displayDate: String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        guard let date = formatter.date(from: createdAt) else { return createdAt }
+        guard let date = MessagePresentation.date(createdAt) else { return createdAt }
         return date.formatted(date: .abbreviated, time: .shortened)
     }
 }

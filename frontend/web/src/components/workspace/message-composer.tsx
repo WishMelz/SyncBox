@@ -1,10 +1,21 @@
-import { type FormEvent, type RefObject } from 'react';
+import { useEffect, useRef, type FormEvent, type KeyboardEvent, type RefObject } from 'react';
 import { Send, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { AttachmentDrafts } from '@/components/chat/attachment-drafts';
 import { AttachmentMenu } from '@/components/chat/attachment-menu';
 import { formatBytes } from '@/lib/attachments';
+import { useSendShortcut } from '@/lib/preferences';
 import type { UploadProgress } from '@/services/attachments';
+
+const MAX_TEXTAREA_HEIGHT = 220;
+
+function supportsFieldSizingContent(): boolean {
+  return (
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    CSS.supports('field-sizing', 'content')
+  );
+}
 
 export function MessageComposer({
   dragging,
@@ -39,6 +50,57 @@ export function MessageComposer({
   onClearNotice: () => void;
   onCancelUpload: () => void;
 }) {
+  const [sendShortcut, setSendShortcut] = useSendShortcut();
+  const lastCompositionEndRef = useRef(-Infinity);
+  const isApple =
+    typeof navigator !== 'undefined' &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const modKeyLabel = isApple ? '⌘' : 'Ctrl';
+
+  useEffect(() => {
+    if (supportsFieldSizingContent()) return;
+    const input = messageInput.current;
+    if (!input) return;
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
+  }, [draft, messageInput]);
+
+  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    const isComposing =
+      e.nativeEvent.isComposing ||
+      e.nativeEvent.keyCode === 229 ||
+      Math.abs(e.timeStamp - lastCompositionEndRef.current) < 50;
+    if (e.key !== 'Enter' || e.altKey || e.repeat || isComposing) return;
+
+    const hasMod = e.metaKey || e.ctrlKey;
+    if (sendShortcut === 'mod-enter') {
+      if (hasMod && !e.shiftKey) {
+        e.preventDefault();
+        onSubmit(e);
+      }
+      return;
+    }
+
+    const desktop = window.matchMedia('(min-width: 768px) and (pointer: fine)').matches;
+    if (!e.shiftKey && (desktop || hasMod)) {
+      e.preventDefault();
+      onSubmit(e);
+    }
+  }
+
+  const shortcutLabel =
+    sendShortcut === 'enter' ? 'Enter 发送' : `${modKeyLabel}+Enter 发送`;
+
+  const shortcutTitle =
+    sendShortcut === 'enter'
+      ? 'Enter 发送，Shift + Enter 换行（点击切换发送快捷键）'
+      : `${modKeyLabel} + Enter 发送，Enter 换行（点击切换发送快捷键）`;
+
+  const sendTitle =
+    sendShortcut === 'enter'
+      ? '发送（Enter 发送，Shift + Enter 换行）'
+      : `发送（${modKeyLabel} + Enter 发送，Enter 换行）`;
+
   return (
     <form
       className={`composer ${dragging ? 'composer-dragging' : ''}`}
@@ -87,46 +149,47 @@ export function MessageComposer({
           e.target.value = '';
         }}
       />
-      <div className="composer-entry">
-        <AttachmentMenu
-          disabled={busy || files.length >= 5}
-          onFiles={() => fileInput.current?.click()}
-          onImages={() => imageInput.current?.click()}
-        />
+      <div className="composer-box">
         <textarea
           ref={messageInput}
           aria-label="消息内容"
-          placeholder="输入消息…"
+          placeholder="输入或粘贴文案、密钥、链接…"
           rows={1}
           maxLength={50000}
           value={draft}
           disabled={busy}
           onChange={(e) => onDraftChange(e.target.value)}
-          onKeyDown={(e) => {
-            const desktop = window.matchMedia('(min-width: 768px) and (pointer: fine)').matches;
-            if (
-              e.key === 'Enter' &&
-              !e.shiftKey &&
-              !e.altKey &&
-              !e.repeat &&
-              !e.nativeEvent.isComposing &&
-              e.nativeEvent.keyCode !== 229 &&
-              (desktop || e.metaKey || e.ctrlKey)
-            ) {
-              e.preventDefault();
-              onSubmit(e);
-            }
+          onCompositionEnd={(e) => {
+            lastCompositionEndRef.current = e.timeStamp;
           }}
+          onKeyDown={handleKeyDown}
         />
-        <Button
-          className="composer-send"
-          aria-label={busy ? '发送中' : '发送'}
-          title="发送；电脑端 Enter 发送、Shift + Enter 换行"
-          disabled={busy || (!draft.trim() && !files.length)}
-          type="submit"
-        >
-          <Send size={22} />
-        </Button>
+        <div className="composer-footer">
+          <div className="composer-footer-left flex items-center gap-2 min-w-0">
+            <AttachmentMenu
+              disabled={busy || files.length >= 5}
+              onFiles={() => fileInput.current?.click()}
+              onImages={() => imageInput.current?.click()}
+            />
+            <button
+              type="button"
+              className="composer-shortcut-hint"
+              title={shortcutTitle}
+              onClick={() => setSendShortcut(sendShortcut === 'enter' ? 'mod-enter' : 'enter')}
+            >
+              {shortcutLabel}
+            </button>
+          </div>
+          <Button
+            className="composer-send"
+            title={sendTitle}
+            disabled={busy || (!draft.trim() && !files.length)}
+            type="submit"
+          >
+            <Send size={14} aria-hidden="true" />
+            <span>{busy ? '发送中' : '发送'}</span>
+          </Button>
+        </div>
       </div>
       {uploadProgress !== null && (
         <section className="attachment-upload-progress" role="status" aria-live="polite">

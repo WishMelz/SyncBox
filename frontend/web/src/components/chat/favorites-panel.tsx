@@ -38,13 +38,16 @@ export function FavoritesPanel({
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false);
   const panel = useRef<HTMLElement>(null);
+  const backdropPointerDownRef = useRef(false);
   const lastFilterKey = useRef('');
   const expire = useRef(onExpired);
   expire.current = onExpired;
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     panel.current?.focus();
-    return () => previous?.focus();
+    return () => {
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
   }, []);
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -115,7 +118,17 @@ export function FavoritesPanel({
     else setError(e instanceof ApiError ? e.message : '操作失败，请重试。');
   }
   return (
-    <div className="favorites-backdrop" onClick={onClose}>
+    <div
+      className="favorites-backdrop"
+      onPointerDown={(event) => {
+        backdropPointerDownRef.current = event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        const startedOnBackdrop = backdropPointerDownRef.current;
+        backdropPointerDownRef.current = false;
+        if (startedOnBackdrop && event.target === event.currentTarget) onClose();
+      }}
+    >
       <section
         ref={panel}
         tabIndex={-1}

@@ -16,6 +16,9 @@ final class ConnectionModel {
     var workspace: WorkspaceModel?
     private(set) var api: APIClient?
     private(set) var deviceId: String?
+    var hasSavedSession: Bool {
+        api?.token != nil && !serverText.isEmpty
+    }
     private var restored = false
     private let platform: String
     private let store: SessionStore
@@ -30,9 +33,11 @@ final class ConnectionModel {
 
     func restore() async {
         guard !restored else { return }
-        restored = true
         await run {
-            guard let saved = try self.store.read() else { return }
+            guard let saved = try self.store.read() else {
+                self.restored = true
+                return
+            }
             self.serverText = saved.server
             self.allowHTTP = saved.allowHTTP
             self.deviceId = saved.deviceId
@@ -41,6 +46,7 @@ final class ConnectionModel {
             self.api = api
             api.token = saved.token
             try await self.resumeOrLoadStatus()
+            self.restored = true
         }
     }
 
@@ -54,6 +60,7 @@ final class ConnectionModel {
             if saved?.server == url.absoluteString { self.api?.token = saved?.token }
             try self.persist()
             try await self.resumeOrLoadStatus()
+            self.restored = true
         }
     }
 
@@ -76,6 +83,7 @@ final class ConnectionModel {
                     try await self.registerDevice()
                     try self.persist()
                     self.enterWorkspace()
+                    self.restored = true
                 } catch {
                     try? await api.remove("/auth/logout", method: "POST")
                     api.token = nil
