@@ -169,6 +169,11 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(
+        () => tester.binding.handleAppLifecycleStateChanged(
+          AppLifecycleState.resumed,
+        ),
+      );
       final eventClients = <_TestEventClient>[];
       final api = ApiClient(
         Uri.parse('https://example.com'),
@@ -201,8 +206,12 @@ void main() {
       await tester.pump();
       expect(eventClients.single.closed, true);
 
-      await tester.pumpWidget(const SizedBox.shrink());
+      // Restore resumed before unmounting so SchedulerBinding re-enables frames
+      // and pumpWidget actually disposes WorkspacePage and cancels all timers.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      expect(eventClients.every((e) => e.closed), true);
       c.dispose();
       api.close();
     },
