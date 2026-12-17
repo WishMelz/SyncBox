@@ -169,11 +169,29 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-      addTearDown(
-        () => tester.binding.handleAppLifecycleStateChanged(
-          AppLifecycleState.resumed,
-        ),
-      );
+      addTearDown(() {
+        final state = tester.binding.lifecycleState;
+        if (state == AppLifecycleState.hidden) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.inactive,
+          );
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+        } else if (state == AppLifecycleState.paused) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.detached,
+          );
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+        } else if (state == AppLifecycleState.inactive ||
+            state == AppLifecycleState.detached) {
+          tester.binding.handleAppLifecycleStateChanged(
+            AppLifecycleState.resumed,
+          );
+        }
+      });
       final eventClients = <_TestEventClient>[];
       final api = ApiClient(
         Uri.parse('https://example.com'),
@@ -194,14 +212,15 @@ void main() {
       expect(eventClients.length, 1);
       expect(eventClients.single.closed, false);
 
-      // Hiding to tray triggers inactive/hidden; Windows must stay active.
+      // Hiding to tray triggers inactive -> hidden -> paused; Windows must stay active.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
       expect(eventClients.length, 1);
       expect(eventClients.single.closed, false);
 
-      // Exiting (detached) stops background sync.
+      // Exiting (paused -> detached) stops background sync.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.detached);
       await tester.pump();
       expect(eventClients.single.closed, true);
